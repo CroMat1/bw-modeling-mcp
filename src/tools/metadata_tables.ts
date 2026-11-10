@@ -212,6 +212,47 @@ function hasStatements(code: string): boolean {
     .some((l) => l && !l.startsWith('*') && !l.startsWith('"') && !/insert your code here/i.test(l));
 }
 
+/**
+ * The routine steps of a transformation, with their source where the release keeps it inline.
+ *
+ * BW/4HANA has RSTRANSTEPROUT-CODE (a string holding the whole method); BW 7.5 has no such
+ * column and rejects the statement, so the read falls back to the columns both releases share
+ * and the source comes from RSAABAP alone.
+ */
+async function readRoutineSteps(client: BwClient, scope: string): Promise<Row[]> {
+  const columns = 'ruleid, stepid, kind, codeid';
+  try {
+    return await queryTable(client, `SELECT ${columns}, code FROM rstransteprout WHERE ${scope}`, 100);
+  } catch {
+    return queryTable(client, `SELECT ${columns} FROM rstransteprout WHERE ${scope}`, 100);
+  }
+}
+
+/**
+ * The source lines of one code ID from RSAABAP (CHAR 72 per line, method body only).
+ *
+ * Not filtered on OBJVERS 'A': on BW/4HANA the lines of an active transformation's routines
+ * are stored under OBJVERS 'M' only — the CODEID is shared by the A and M versions of RSTRAN —
+ * so an 'A' filter returns nothing (verified on a production BW/4HANA system). The lines of
+ * one version are taken, in the order A, M, then whatever else exists, so two versions are
+ * never interleaved.
+ */
+async function readAbapLines(client: BwClient, codeId: string): Promise<string> {
+  const lines = await queryTable(
+    client,
+    `SELECT objvers, line_no, line FROM rsaabap WHERE codeid = '${sqlLiteral(codeId)}' ` +
+      `ORDER BY objvers, line_no ASCENDING`,
+    5000,
+  );
+  const versions = [...new Set(lines.map((l) => l.OBJVERS))];
+  const chosen = ['A', 'M'].find((v) => versions.includes(v)) ?? versions[0];
+  return lines
+    .filter((l) => l.OBJVERS === chosen)
+    .sort((a, b) => Number(a.LINE_NO) - Number(b.LINE_NO))
+    .map((l) => l.LINE)
+    .join('\n');
+}
+
 async function readTransformation(client: BwClient, tranId: string): Promise<string> {
   const id = sqlLiteral(tranId.toUpperCase());
   const scope = `tranid = '${id}' AND objvers = 'A'`;
@@ -232,9 +273,7 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
       2000,
     ),
     queryTable(client, `SELECT ruleid, stepid, value FROM rstranstepcnst WHERE ${scope}`, 200),
-    // No CODE column here: BW/4HANA carries the source inline, BW 7.5 does not. Both keep
-    // it in RSAABAP under CODEID, so that is the one path that works on either release.
-    queryTable(client, `SELECT ruleid, stepid, kind, codeid FROM rstransteprout WHERE ${scope}`, 100),
+    readRoutineSteps(client, scope),
   ]);
 
   // RSTRAN carries the code IDs of the start/end/expert routines directly. Relying on those
@@ -253,17 +292,24 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
       ),
     ),
   ];
+  // BW/4HANA: the complete routine (METHOD … ENDMETHOD) sits inline in RSTRANSTEPROUT-CODE,
+  // and RSTRAN's code IDs are the same CODEIDs. Only what is not there goes to RSAABAP.
+  const inline = new Map<string, string>();
+  for (const r of routines) {
+    const code = (r.CODE ?? '').replace(/\r\n?/g, '\n');
+    if (r.CODEID && code.trim()) inline.set(r.CODEID, code);
+  }
   const sources = await Promise.all(
-    codeIds.map((codeId) =>
-      queryTable(
-        client,
-        `SELECT line_no, line FROM rsaabap WHERE codeid = '${sqlLiteral(codeId)}' ` +
-          `AND objvers = 'A' ORDER BY line_no ASCENDING`,
-        5000,
-      ).then((lines) => [codeId, lines.map((l) => l.LINE).join('\n')] as const),
-    ),
+    codeIds
+      .filter((codeId) => !inline.has(codeId))
+      .map((codeId) => readAbapLines(client, codeId).then((code) => [codeId, code] as const)),
   );
-  const codeOf = new Map(sources);
+  const codeOf = new Map([...inline, ...sources]);
+  const NO_SOURCE = '(no source lines found in RSTRANSTEPROUT-CODE or RSAABAP)';
+  const sourceOf = (codeId: string): string => {
+    const code = codeOf.get(codeId) ?? '';
+    return code.trim() ? code : NO_SOURCE;
+  };
 
   /**
    * Fields belonging to one rule, by side: PARAMTYPE 0 is inbound, 1 is outbound.
@@ -299,6 +345,13 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
   ];
   for (const [label, codeId] of globals) {
     const code = codeId ? codeOf.get(codeId) ?? '' : '';
+    // A code ID whose source cannot be read is not the same as an untouched template:
+    // saying "(none)" there would hide declarations the routines depend on.
+    if (codeId && !code.trim()) {
+      out.push(`  ${label}: (code id ${codeId})`);
+      out.push(indent(NO_SOURCE));
+      continue;
+    }
     if (!hasStatements(code)) {
       out.push(`  ${label}: (none)`);
       continue;
@@ -317,17 +370,17 @@ async function readTransformation(client: BwClient, tranId: string): Promise<str
       continue;
     }
     out.push(`  ${label}: (code id ${codeId})`);
-    out.push(indent(codeOf.get(codeId) ?? '(no source lines found in RSAABAP)'));
+    out.push(indent(sourceOf(codeId)));
   }
   // Anything else with source attached: field routines, formulas, and whatever a given
   // release calls them — the header only covers start/end/expert.
   const headerIds = new Set([header.STARTROUTINE, header.ENDROUTINE, header.EXPERT].filter(Boolean));
+  const globalIds = new Set([header.GLBCODE, header.GLBCODE2].filter(Boolean));
   for (const r of routines) {
-    if (headerIds.has(r.CODEID)) continue;
-    const code = codeOf.get(r.CODEID);
-    if (!code?.trim()) continue;
+    // Globals are rendered above from the header; listing them again here would only repeat them.
+    if (!r.CODEID || headerIds.has(r.CODEID) || globalIds.has(r.CODEID)) continue;
     out.push(`  ${r.KIND || 'routine'} (rule ${r.RULEID}, step ${r.STEPID}, code id ${r.CODEID}):`);
-    out.push(indent(code));
+    out.push(indent(sourceOf(r.CODEID)));
   }
 
   // ── Field mappings ──
