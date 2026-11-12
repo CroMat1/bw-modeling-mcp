@@ -33,12 +33,14 @@
  * the credentials.
  */
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { DESCRIBE_TOOL, FOCUSED_TOOLS, type ToolMode } from './surface/focused.js';
 
 export type Scope = 'read' | 'analyst' | 'write';
 
 export const SCOPES: readonly Scope[] = ['read', 'analyst', 'write'];
 
 const READ_TOOLS = new Set([
+  'bw_check',
   'bw_get_adso',
   'bw_get_afo_workbook',
   'bw_get_aggregation_level',
@@ -184,11 +186,24 @@ const DESTRUCTIVE_TOOLS = new Set([
   'bw_activate',
   'bw_activate_process_chain',
   'bw_create_transport_task',
+  'bw_restart_process_chain_step',
 ]);
+
+/**
+ * Tool che la sorgente classifica `read` per gli scope ma che la sola lettura tiene fuori,
+ * perche' nel dubbio si trattano come scritture.
+ *
+ * - `bw_check` (v2.0.0): esegue i controlli d'attivazione sulla versione inattiva con una POST
+ *   a `/sap/bw/modeling/checkruns`, con token CSRF e una sessione nuova. Non attiva e non chiede
+ *   lock, ma e' un'esecuzione lato server sul sistema di produzione e non una lettura del
+ *   repository: in sola lettura non serve (non c'e' nulla di inattivo da controllare) e non
+ *   si espone.
+ */
+const READ_ONLY_EXCLUDED = new Set(['bw_check']);
 
 /** True se il tool non modifica nulla nel BW. Un nome sconosciuto e' una scrittura. */
 export function isReadOnlyTool(toolName: string): boolean {
-  return READ_TOOLS.has(toolName);
+  return READ_TOOLS.has(toolName) && !READ_ONLY_EXCLUDED.has(toolName);
 }
 
 /**
@@ -225,6 +240,82 @@ export function applyServerMode<T extends { name: string; annotations?: Record<s
   return tools
     .filter((t) => !readOnly || isReadOnlyTool(t.name))
     .map((t) => ({ ...t, annotations: { ...toolAnnotations(t.name), ...(t.annotations ?? {}) } }));
+}
+
+/**
+ * Annotazioni di un tool della superficie focused, derivate dai tool full che espone in questo
+ * momento (`offered`): e' readOnly solo se tutte le sue operazioni sono letture. `bw_describe`
+ * non contatta il BW: descrive soltanto il catalogo.
+ */
+export function focusedToolAnnotations(focusedName: string, offered: ReadonlySet<string>): {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  openWorldHint: boolean;
+} {
+  if (focusedName === DESCRIBE_TOOL) return { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+  const spec = FOCUSED_TOOLS.find((t) => t.name === focusedName);
+  const members = spec ? spec.members.map((m) => m.tool).filter((t) => offered.has(t)) : [focusedName];
+  const readOnly = members.length > 0 && members.every(isReadOnlyTool);
+  return {
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly && members.some((t) => DESTRUCTIVE_TOOLS.has(t)),
+    openWorldHint: true,
+  };
+}
+
+/**
+ * Catalogo focused da pubblicare: i tool focused sono gia' costruiti sui soli tool full offerti
+ * (in sola lettura: le sole letture); qui si aggiungono le annotazioni e, per difesa, si toglie
+ * in sola lettura ogni tool focused che non risulti di sola lettura.
+ */
+export function applyFocusedServerMode<T extends { name: string; annotations?: Record<string, unknown> }>(
+  focused: readonly T[],
+  offered: ReadonlyArray<{ name: string }>,
+  readOnly: boolean = readOnlyMode(),
+): Array<T & { annotations: Record<string, unknown> }> {
+  const names = new Set(offered.map((t) => t.name));
+  return focused
+    .map((t) => ({ ...t, annotations: { ...focusedToolAnnotations(t.name, names), ...(t.annotations ?? {}) } }))
+    .filter((t) => !readOnly || t.annotations.readOnlyHint === true);
+}
+
+/**
+ * In sola lettura: il motivo per cui una chiamata va rifiutata, o `undefined` se e' una lettura.
+ *
+ * Si guarda il tool full a cui la chiamata arriverebbe, a prescindere da cosa e' offerto:
+ * - in focused mode un tool focused porta al membro scelto dal discriminatore; senza
+ *   discriminatore, al tool full omonimo (bw_activate, bw_delete, bw_query_data: vedi
+ *   `resolveFocusedCall`). Un discriminatore sconosciuto passa solo se il tool focused ha
+ *   almeno una lettura: la risoluzione rispondera' con i valori ammessi;
+ * - ogni altro nome e' un tool full, e passa solo se e' una lettura.
+ * Un nome sconosciuto e' trattato come scrittura.
+ */
+export function readOnlyRefusal(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  mode: ToolMode,
+  readOnly: boolean = readOnlyMode(),
+): string | undefined {
+  if (!readOnly) return undefined;
+  const refusal = (target: string) =>
+    `Tool '${target}' is a write tool and this server runs in read-only mode (BW_READ_ONLY): ` +
+    'nothing can be created, changed, activated, checked, deleted, run or transported.';
+  if (mode === 'focused') {
+    if (name === DESCRIBE_TOOL) return undefined;
+    const spec = FOCUSED_TOOLS.find((t) => t.name === name);
+    if (spec) {
+      const value = args?.[spec.discriminator];
+      const target =
+        typeof value === 'string'
+          ? spec.members.find((m) => m.value === value)?.tool
+          : value === undefined
+            ? spec.members.find((m) => m.tool === name)?.tool
+            : undefined;
+      if (target) return isReadOnlyTool(target) ? undefined : refusal(target);
+      return spec.members.some((m) => isReadOnlyTool(m.tool)) ? undefined : refusal(name);
+    }
+  }
+  return isReadOnlyTool(name) ? undefined : refusal(name);
 }
 
 /** Accepts bare or XSUAA-qualified scopes (`bwmcp!t123.read`). */
