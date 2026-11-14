@@ -328,7 +328,7 @@ Change the delta process of a DataSource (`deltaProperties`). Full read-modify-w
 Set the transfer flag of one or more DataSource fields (`fieldProperties@transfer`) and/or the segment `language_field`. At least one of `fields` / `language_field` must be given.
 
 ### `bw_preview_datasource` _(Read only)_
-Fetch a live data preview from a DataSource. Resolves field names automatically and renders a formatted table. Parameters: `datasource_name`, `source_system`, `records` (default 20).
+Fetch a live data preview from a DataSource. Resolves field names automatically and renders a formatted table. Parameters: `datasource_name`, `source_system`, `records` (default 10, at most 100: a larger number is reduced to 100 and the answer says so). `source_system` is up to 10 letters, digits or underscores; anything else is refused before the request.
 
 ---
 

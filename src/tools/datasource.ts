@@ -5,6 +5,9 @@ import {
   bwSeg,
   bwSegUpper,
   bwEscapeName,
+  bwEncodeSeg,
+  bwSourceSystem,
+  bwSourceSystemType,
   lockSessionHeader,
   decodeXmlEntities,
 } from '../bw-client.js';
@@ -73,7 +76,7 @@ export async function bwListSourceSystems(
   const ssysUrls: string[] = [];
 
   if (sourceSystemType) {
-    ssysUrls.push(`${BASE}/ssys/${sourceSystemType.toLowerCase()}`);
+    ssysUrls.push(`${BASE}/ssys/${bwSourceSystemType(sourceSystemType).toLowerCase()}`);
   } else {
     const { body: rootBody } = await client.get(BASE, 'application/atom+xml');
     for (const e of parseEntries(rootBody)) {
@@ -171,7 +174,7 @@ export async function bwListDatasources(
     }
   }
 
-  await recurse(`${BASE}/lsys/${sourceSystem.toLowerCase()}`, [], 0);
+  await recurse(`${BASE}/lsys/${bwSourceSystem(sourceSystem).toLowerCase()}`, [], 0);
 
   if (format === 'raw') return rawBlocks.join('\n\n');
 
@@ -341,7 +344,7 @@ export async function bwGetDatasource(
   sourceSystem: string,
   format: 'text' | 'raw' = 'text',
 ): Promise<string> {
-  const url = `/sap/bw/modeling/rsds/${encodeURIComponent(bwEscapeName(datasourceName))}/${sourceSystem.toUpperCase()}/m`;
+  const url = `/sap/bw/modeling/rsds/${bwEncodeSeg(bwEscapeName(datasourceName))}/${bwSourceSystem(sourceSystem)}/m`;
   const { body, headers } = await client.get(url, RSDS_ACCEPT);
 
   if (format === 'raw') return body;
@@ -509,7 +512,7 @@ function deriveSourceSystemType(xsiType: string, context: string | null, hanaTyp
 }
 
 export async function bwGetSourceSystem(client: BwClient, sourceSystem: string): Promise<string> {
-  const url = `/sap/bw/modeling/lsys/${sourceSystem.toLowerCase()}/a`;
+  const url = `/sap/bw/modeling/lsys/${bwSourceSystem(sourceSystem).toLowerCase()}/a`;
   const { body, headers } = await client.get(url, LSYS_ACCEPT);
 
   // Root element opening tag attributes (up to first closing >)
@@ -675,7 +678,7 @@ export async function bwListRemoteEntities(
   searchPattern: string = '*',
   resultSize: number = 200,
 ): Promise<string> {
-  const ssUpper = sourceSystem.toUpperCase();
+  const ssUpper = bwSourceSystem(sourceSystem);
   const classic = cachedPlatform()?.platform === 'classic';
 
   // The value help sits at a different address on a classic release, with different
@@ -739,7 +742,7 @@ export async function bwCreateDatasource(
 ): Promise<string> {
   const dsUpper = datasourceName.toUpperCase();
   const dsLower = datasourceName.toLowerCase();
-  const ssUpper = sourceSystem.toUpperCase();
+  const ssUpper = bwSourceSystem(sourceSystem);
   const apco = applicationComponent.toUpperCase();
   // externalObject must match the remote entity's technicalName exactly — do NOT transform case.
   const externalObject = hanaEntity ?? datasourceName;
@@ -822,13 +825,40 @@ export async function bwCreateDatasource(
   return `${header}\n${structure}`;
 }
 
+/** Rows a DataSource preview returns when the caller does not say how many. */
+export const PREVIEW_DEFAULT_RECORDS = 10;
+/** Most rows one DataSource preview may ask for: the extractor runs on the source system. */
+export const PREVIEW_MAX_RECORDS = 100;
+
+/**
+ * The number of rows to ask the source system for: the default when none is given, at most
+ * PREVIEW_MAX_RECORDS (a larger number is reduced to it, and the answer says so). Anything that
+ * is not a whole number of at least 1 is refused before the request.
+ */
+export function previewRecords(records: unknown): { records: number; capped: boolean } {
+  if (records === undefined || records === null) return { records: PREVIEW_DEFAULT_RECORDS, capped: false };
+  const n = typeof records === 'string' && records.trim() !== '' ? Number(records) : records;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1) {
+    throw new Error(
+      `records must be a whole number between 1 and ${PREVIEW_MAX_RECORDS}, got ${JSON.stringify(records)}. ` +
+      'Nothing was sent to the system.',
+    );
+  }
+  return n > PREVIEW_MAX_RECORDS ? { records: PREVIEW_MAX_RECORDS, capped: true } : { records: n, capped: false };
+}
+
 export async function bwPreviewDatasource(
   client: BwClient,
   datasourceName: string,
   sourceSystem: string,
-  records: number = 20,
+  requestedRecords?: number,
 ): Promise<string> {
-  const structureUrl = `/sap/bw/modeling/rsds/${bwSeg(datasourceName)}/${sourceSystem.toUpperCase()}/m`;
+  // Both checks come before the first request: a source system outside its character class
+  // would move the GET and the POST below to another path of the system, and an unbounded
+  // record count would run the source extractor without a limit.
+  const ssUpper = bwSourceSystem(sourceSystem);
+  const { records, capped } = previewRecords(requestedRecords);
+  const structureUrl = `/sap/bw/modeling/rsds/${bwSeg(datasourceName)}/${ssUpper}/m`;
   const { body: structureBody } = await client.get(structureUrl, RSDS_ACCEPT);
 
   const segMatch = structureBody.match(/<segment\b[^>]*ID="0001"[^>]*>([\s\S]*?)<\/segment>/);
@@ -852,7 +882,7 @@ export async function bwPreviewDatasource(
   fieldEntries.sort((a, b) => a.position - b.position);
   const fieldNames = fieldEntries.map(f => f.name);
 
-  const url = `/sap/bw/modeling/rsdsint/dataprev/${bwSegUpper(datasourceName)}/${sourceSystem.toUpperCase()}?records=${records}&external=true`;
+  const url = `/sap/bw/modeling/rsdsint/dataprev/${bwSegUpper(datasourceName)}/${ssUpper}?records=${records}&external=true`;
   const csrfToken = await client.getCsrfToken();
   const { body: previewBody } = await client.rawPost(url, '', {
     'x-csrf-token': csrfToken,
@@ -868,8 +898,10 @@ export async function bwPreviewDatasource(
   const rows: string[][] = parsed['T_DATA_0001'] ?? [];
 
   const summaryHeader = [
-    `DataSource: ${datasourceName.toUpperCase()} / Source System: ${sourceSystem.toUpperCase()}`,
-    `Records: ${rows.length} (requested: ${records})`,
+    `DataSource: ${datasourceName.toUpperCase()} / Source System: ${ssUpper}`,
+    capped
+      ? `Records: ${rows.length} (requested: ${requestedRecords}, reduced to the maximum of ${PREVIEW_MAX_RECORDS})`
+      : `Records: ${rows.length} (requested: ${records})`,
   ].join('\n');
 
   if (rows.length === 0) {
@@ -939,7 +971,7 @@ export async function bwChangeDatasourceDelta(
 ): Promise<string> {
   const dsUpper = args.datasourceName.toUpperCase();
   const dsLower = args.datasourceName.toLowerCase();
-  const ssUpper = args.sourceSystem.toUpperCase();
+  const ssUpper = bwSourceSystem(args.sourceSystem);
   const mUrl = `/sap/bw/modeling/rsds/${bwSegUpper(dsUpper)}/${ssUpper}/m`;
 
   // 1. Read current full body (this exact XML is PUT back with one attribute changed).
@@ -1058,7 +1090,7 @@ export async function bwSetDatasourceFields(
 ): Promise<string> {
   const dsUpper = args.datasourceName.toUpperCase();
   const dsLower = args.datasourceName.toLowerCase();
-  const ssUpper = args.sourceSystem.toUpperCase();
+  const ssUpper = bwSourceSystem(args.sourceSystem);
   const mUrl = `/sap/bw/modeling/rsds/${bwSegUpper(dsUpper)}/${ssUpper}/m`;
 
   const hasFields = !!args.fields && args.fields.length > 0;

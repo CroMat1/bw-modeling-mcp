@@ -1,4 +1,4 @@
-import { BwClient, bwSeg } from '../bw-client.js';
+import { BwClient, bwSeg, odataString } from '../bw-client.js';
 
 const MONITORING = '/sap/bc/http/sap/bw4/v1/monitoring';
 const POLL_INTERVAL_MS = 5000;
@@ -185,7 +185,7 @@ export function buildRestartUrl(chainId: string, logId: string, step: ChainStep)
 }
 
 async function readChainSteps(client: BwClient, chainId: string, logId: string): Promise<ChainStep[]> {
-  const filter = encodeURIComponent(`chainId eq '${chainId}' and logId eq '${logId}'`);
+  const filter = encodeURIComponent(`chainId eq ${odataString(chainId)} and logId eq ${odataString(logId)}`);
   const res = await client.rawGet(`${PCM_ODATA}/ChainProcessSet?$format=json&$filter=${filter}`, {
     Accept: 'application/json',
   });

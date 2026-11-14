@@ -4239,11 +4239,11 @@ const TOOL_DEFINITIONS = [
           },
           source_system: {
             type: 'string',
-            description: 'Logical source system name (e.g. "LSYS_NAME"). Case-insensitive.',
+            description: 'Logical source system name (e.g. "LSYS_NAME"): up to 10 letters, digits or underscores. Case-insensitive.',
           },
           records: {
             type: 'number',
-            description: 'Number of records to fetch (default: 20). SAP returns at most this many rows.',
+            description: 'Number of records to fetch: default 10, at most 100 (a larger number is reduced to 100 and the answer says so). SAP returns at most this many rows.',
           },
         },
         required: ['datasource_name', 'source_system'],
@@ -7733,7 +7733,7 @@ async function handleToolCall(
           client,
           args?.datasource_name as string,
           args?.source_system as string,
-          (args?.records as number | undefined) ?? 20,
+          args?.records as number | undefined,
         );
         break;
 

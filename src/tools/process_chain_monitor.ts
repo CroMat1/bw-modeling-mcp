@@ -1,4 +1,4 @@
-import { BwClient } from '../bw-client.js';
+import { BwClient, bwLogId, odataString } from '../bw-client.js';
 import {
   NodeLog, formatLongText, formatNodeLogs, isNotableType, parseLongText, readChainNodeLogs,
 } from './sap_messages.js';
@@ -109,10 +109,10 @@ export async function bwListProcessChainRuns(
   limit: number = 20,
 ): Promise<string> {
   const filterParts: string[] = [];
-  if (chainName) filterParts.push(`chainId eq '${chainName}'`);
+  if (chainName) filterParts.push(`chainId eq ${odataString(chainName)}`);
   if (dateFrom) filterParts.push(`startDate ge datetime'${toOdataDatetime(dateFrom)}'`);
   if (dateTo) filterParts.push(`startDate le datetime'${toOdataDatetime(dateTo)}'`);
-  if (status) filterParts.push(`status eq '${status}'`);
+  if (status) filterParts.push(`status eq ${odataString(status)}`);
 
   const url = buildODataUrl('RV_C_PCMLOG_CDS', 'Rv_C_PcmLog', {
     filter: filterParts.length > 0 ? filterParts.join(' and ') : undefined,
@@ -168,7 +168,11 @@ export async function bwGetProcessChainRunDetail(
   logId: string,
   includeWarnings: boolean = false,
 ): Promise<string> {
-  const baseFilter = `chainId eq '${chainId}' and logId eq '${logId}'`;
+  // log_id goes into the monitoring URL path (readChainNodeLogs) and must not move it
+  // elsewhere: checked here, before the first request. Both values enter the OData filter
+  // as quoted literals with the quote doubled, so they cannot rewrite the filter.
+  logId = bwLogId(logId);
+  const baseFilter = `chainId eq ${odataString(chainId)} and logId eq ${odataString(logId)}`;
 
   // Sequential, and the message log is best effort. Both sets used to be fetched with
   // Promise.all, so a failure in either took the whole answer with it — and the gateway
@@ -314,7 +318,7 @@ export async function bwListProcessChainLastStatus(
   limit?: number,
 ): Promise<string> {
   const filterParts: string[] = [];
-  if (status) filterParts.push(`lastStatus eq '${status}'`);
+  if (status) filterParts.push(`lastStatus eq ${odataString(status)}`);
   if (lastStartFrom) filterParts.push(`lastStartDate ge datetime'${toOdataDatetime(lastStartFrom)}'`);
   if (lastStartTo) filterParts.push(`lastStartDate le datetime'${toOdataDatetime(lastStartTo)}'`);
 
