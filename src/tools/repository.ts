@@ -1,4 +1,4 @@
-import { BwClient, decodeXmlEntities } from '../bw-client.js';
+import { BwClient, bwRepoPath, decodeXmlEntities } from '../bw-client.js';
 
 const BASE = '/sap/bw/modeling/repo/infoproviderstructure';
 const CHILDREN_PREFIX = `${BASE}/`;
@@ -99,8 +99,9 @@ function parseAtomFeed(xml: string): RepoEntry[] {
 }
 
 export async function bwListContents(client: BwClient, path: string): Promise<string> {
-  // Normalise: strip leading/trailing slashes, lowercase
-  const normalizedPath = path.toLowerCase().replace(/^\/+/, '').replace(/\/+$/, '');
+  // Normalise: strip leading/trailing slashes, lowercase. A segment that climbs out of the
+  // tree ("..") or a ? / # that cuts the path is refused before the request.
+  const normalizedPath = bwRepoPath(path).toLowerCase();
   const url = normalizedPath ? `${BASE}/${normalizedPath}` : BASE;
 
   const { body } = await client.get(url, 'application/atom+xml');

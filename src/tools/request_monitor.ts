@@ -1,4 +1,4 @@
-import { BwClient, createClientFromEnv } from '../bw-client.js';
+import { BwClient, bwEncodeSeg, bwStorageCode, createClientFromEnv } from '../bw-client.js';
 import {
   NodeLog, dtpRequestInstance, findChainRunOfRequest, formatLongText, formatNodeLogs,
   parseLongText, readChainNodeLogs,
@@ -178,12 +178,12 @@ export async function bwGetRequest(
     );
   }
   requestTsn = String(requestTsn).trim();
-  const s = storage.toLowerCase();
-  const headerUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(requestTsn)}/${s}`;
-  const dtpInfoUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(requestTsn)}/${s}/datatransferprocessinformation`;
+  const s = bwStorageCode(storage).toLowerCase();
+  const headerUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${bwEncodeSeg(requestTsn)}/${s}`;
+  const dtpInfoUrl = `/sap/bc/http/sap/bw4/v1/manage/requests/${bwEncodeSeg(requestTsn)}/${s}/datatransferprocessinformation`;
   const processesUrl = `/sap/bc/http/sap/bw4/v1/manage/processes?request=${encodeURIComponent(requestTsn)}&storage=${s}`;
   const logUrlFor = (tsn: string) =>
-    `/sap/bc/http/sap/bw4/v1/manage/processes/${encodeURIComponent(tsn)}/logs?top=100&readMaximumNumberOfResults=true`;
+    `/sap/bc/http/sap/bw4/v1/manage/processes/${bwEncodeSeg(tsn)}/logs?top=100&readMaximumNumberOfResults=true`;
   const logsUrl = logUrlFor(requestTsn);
 
   // The message log is the primary diagnostic source and needs no storage code, so it must
@@ -449,8 +449,8 @@ export async function bwActivateRequest(
   requestTsn: string,
   storage: string = 'AQ',
 ): Promise<string> {
-  const s = storage.toLowerCase();
-  const url = `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(requestTsn)}/${s}/activate`;
+  const s = bwStorageCode(storage).toLowerCase();
+  const url = `/sap/bc/http/sap/bw4/v1/manage/requests/${bwEncodeSeg(requestTsn)}/${s}/activate`;
 
   const runClient = createClientFromEnv();
   const csrfToken = await runClient.getCsrfToken();
@@ -534,8 +534,8 @@ async function rollbackRequest(
   csrfToken: string,
 ): Promise<void> {
   const url =
-    `/sap/bc/http/sap/bw4/v1/manage/requests/${encodeURIComponent(ref.tsn)}` +
-    `/${ref.storage.toLowerCase()}/rollback`;
+    `/sap/bc/http/sap/bw4/v1/manage/requests/${bwEncodeSeg(ref.tsn)}` +
+    `/${bwStorageCode(ref.storage).toLowerCase()}/rollback`;
   try {
     await client.rawPost(url, '', {
       'Content-Type': 'application/json',

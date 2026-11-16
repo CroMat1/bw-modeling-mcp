@@ -1,4 +1,4 @@
-import { BwClient } from '../bw-client.js';
+import { BwClient, bwLogId } from '../bw-client.js';
 import { queryTable, sqlLiteral } from './metadata_sql.js';
 
 /**
@@ -233,7 +233,7 @@ const MAX_INSTANCES_PER_NODE = 3;
 const MAX_NODES = 5;
 
 async function readChainRoot(client: BwClient, logId: string): Promise<ChainNode[]> {
-  const { body } = await client.rawGet(`${MONITORING_BASE}/${logId.toLowerCase()}`, MONITORING_HEADERS);
+  const { body } = await client.rawGet(`${MONITORING_BASE}/${bwLogId(logId).toLowerCase()}`, MONITORING_HEADERS);
   return (JSON.parse(body) as { aNode?: ChainNode[] }).aNode ?? [];
 }
 
@@ -274,7 +274,7 @@ async function readNodeLog(
   // Instance and job are required: without them the endpoint answers 200 with a different,
   // much shorter log that does not carry the messages of the step.
   const url =
-    `${MONITORING_BASE}/${logId.toLowerCase()}/processes/${(node.sLocation ?? '').toLowerCase()}/log` +
+    `${MONITORING_BASE}/${bwLogId(logId).toLowerCase()}/processes/${(node.sLocation ?? '').toLowerCase()}/log` +
     `?instance=${encodeURIComponent(instance.toLowerCase())}` +
     `&jobidentification=${encodeURIComponent(inst.sJobIdentification ?? '')}`;
   try {
@@ -297,6 +297,7 @@ export async function readChainNodeLogs(
   logId: string,
   instance?: string,
 ): Promise<NodeLog[]> {
+  bwLogId(logId);
   const nodes = await readChainRoot(client, logId);
   const picks: { node: ChainNode; inst: ChainNodeInstance }[] = [];
   if (instance) {

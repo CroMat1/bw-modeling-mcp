@@ -169,12 +169,125 @@ export function bwEscapeName(name: string): string {
  * For a plain ASCII name this is byte-identical to `name.toLowerCase()`.
  */
 export function bwSeg(name: string): string {
-  return encodeURIComponent(bwEscapeName(name).toLowerCase());
+  return bwEncodeSeg(bwEscapeName(name).toLowerCase());
 }
 
 /** Same as `bwSeg`, for the endpoints that address the object in upper case. */
 export function bwSegUpper(name: string): string {
-  return encodeURIComponent(bwEscapeName(name).toUpperCase());
+  return bwEncodeSeg(bwEscapeName(name).toUpperCase());
+}
+
+/**
+ * `encodeURIComponent` for one URL path segment, refusing a segment that climbs.
+ *
+ * `encodeURIComponent` leaves `.` alone, so a value of exactly `.` or `..` survives it and the
+ * URL resolves one level up (`/processtypes/../variants/x/m` is `/variants/x/m`). Such a value
+ * is never a BW name; it is refused before the request, also when it arrives percent-encoded.
+ */
+export function bwEncodeSeg(value: string): string {
+  const text = String(value ?? '');
+  let decoded = text;
+  try {
+    decoded = decodeURIComponent(text);
+  } catch {
+    // Not percent-encoding: encodeURIComponent below escapes the `%` and the value stays literal.
+  }
+  if (text === '.' || text === '..' || decoded === '.' || decoded === '..') {
+    throw new Error(
+      `${JSON.stringify(value)} is not a valid object name: "." and ".." would move the request ` +
+      'to another path of the system. Nothing was sent to the system.',
+    );
+  }
+  return encodeURIComponent(text);
+}
+
+/**
+ * A string literal for an OData `$filter`: in single quotes, with every single quote inside
+ * doubled as OData V2 requires. Without it a value such as `X' or chainId ne '` rewrites the
+ * filter. The caller still percent-encodes the whole filter.
+ */
+export function odataString(value: unknown): string {
+  return `'${String(value ?? '').replace(/'/g, "''")}'`;
+}
+
+/**
+ * A process chain run log id (RSPC LOG_ID, 25 letters and digits), as given. It goes into the
+ * monitoring URL path, so anything else — `../`, `/`, `?`, `#`, `%` — is refused before the
+ * first request.
+ */
+export function bwLogId(value: unknown, label = 'log_id'): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!/^[A-Za-z0-9_]{1,32}$/.test(raw)) {
+    throw new Error(
+      `${label} must be the run log id (letters, digits and underscore, up to 32), ` +
+      `got ${JSON.stringify(value)}. Take it from bw_list_process_chain_runs. Nothing was sent to the system.`,
+    );
+  }
+  return raw;
+}
+
+/**
+ * Check a code that goes into a URL path as it is — upper-cased or lower-cased, but not
+ * escaped — and return it upper-cased. `../`, `?`, `#`, `%` and every other character outside
+ * letters, digits and underscore are refused before any request is sent: left unchecked, a
+ * value such as `../../../bc/adt/...` points the call at another resource of the system.
+ */
+function bwCode(value: unknown, label: string, max: number): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const upper = raw.toUpperCase();
+  if (!new RegExp(`^[A-Z0-9_]{1,${max}}$`).test(upper)) {
+    throw new Error(
+      `${label} must be 1-${max} characters among letters, digits and underscore, ` +
+      `got ${JSON.stringify(value)}. Nothing was sent to the system.`,
+    );
+  }
+  return upper;
+}
+
+/**
+ * A logical source system name (RSLOGSYS, CHAR 10: letters, digits, underscore), upper-cased.
+ * Use it for every source system that enters a URL path.
+ */
+export function bwSourceSystem(value: unknown, label = 'source_system'): string {
+  return bwCode(value, label, 10);
+}
+
+/** A source system type such as `ODP_SAP`, `ODP_BW`, `FILE`, `HANA_LOCAL`, upper-cased. */
+export function bwSourceSystemType(value: unknown, label = 'source_system_type'): string {
+  return bwCode(value, label, 30);
+}
+
+/** A request storage area code such as `AQ`, `AX`, `AT`, `ATTE`, upper-cased. */
+export function bwStorageCode(value: unknown, label = 'storage'): string {
+  return bwCode(value, label, 10);
+}
+
+/**
+ * A relative path of the repository tree (`bw_list_contents`), returned without leading and
+ * trailing slashes. The path has several segments by design, so it is not reduced to one
+ * code: what is refused is a segment that climbs (`.`, `..`, also percent-encoded), a
+ * backslash, and `?` or `#`, which would move the request off the tree.
+ */
+export function bwRepoPath(value: unknown, label = 'path'): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const trimmed = raw.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const refuse = (why: string) => new Error(
+    `${label} ${JSON.stringify(value)} is not a repository path (${why}). ` +
+    'Pass "/" or a children_path from bw_list_contents. Nothing was sent to the system.',
+  );
+  if (/[?#\\]/.test(trimmed)) throw refuse('it contains ?, # or a backslash');
+  for (const seg of trimmed.split('/')) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      throw refuse('a segment is not valid percent-encoding');
+    }
+    if (seg === '' || decoded === '.' || decoded === '..') throw refuse('a segment is empty, "." or ".."');
+    if (/[/\\?#]/.test(decoded)) throw refuse('a segment encodes a slash, a backslash, ? or #');
+  }
+  return trimmed;
 }
 
 export interface GetResult {
@@ -1094,7 +1207,7 @@ export class BwClient {
     const mediaType = resolveMediaType(type);
     const typeLower = type.toLowerCase();
     const href = typeLower === 'rsds'
-      ? `/sap/bw/modeling/rsds/${bwSegUpper(name)}/${(sourceSystem ?? '').toUpperCase()}/m`
+      ? `/sap/bw/modeling/rsds/${bwSegUpper(name)}/${bwSourceSystem(sourceSystem)}/m`
       : `/sap/bw/modeling/${typeLower}/${bwSeg(name)}/m`;
     const body = `<?xml version="1.0" encoding="UTF-8"?>
 <atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:bwModel="http://www.sap.com/bw/modeling">
@@ -1135,7 +1248,7 @@ export class BwClient {
     // RSDS (DataSource) has a compound key (DataSource + source system) and uses an
     // uppercase two-segment URI. All other types use the single-segment lowercase URI.
     const href = typeLower === 'rsds'
-      ? `/sap/bw/modeling/rsds/${bwSegUpper(name)}/${(sourceSystem ?? '').toUpperCase()}/m`
+      ? `/sap/bw/modeling/rsds/${bwSegUpper(name)}/${bwSourceSystem(sourceSystem)}/m`
       : `/sap/bw/modeling/${typeLower}/${bwSeg(name)}/m`;
     const body = `<?xml version="1.0" encoding="UTF-8"?>
 <atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:bwModel="http://www.sap.com/bw/modeling">

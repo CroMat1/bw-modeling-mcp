@@ -1,4 +1,4 @@
-import { BwClient, createClientFromEnv } from '../bw-client.js';
+import { BwClient, bwEncodeSeg, createClientFromEnv } from '../bw-client.js';
 
 /**
  * Characteristic hierarchies through the BW/4HANA data API (/sap/bc/http/sap/bw4/v1/data),
@@ -93,7 +93,7 @@ export interface HierarchyNodeRow {
 export async function listHierarchies(client: BwClient, characteristic: string): Promise<HierarchyHeader[]> {
   const { data } = await getJson<HierarchyHeader[]>(
     client,
-    `/data/infoobjects/${encodeURIComponent(characteristic.toUpperCase())}/hierarchies`,
+    `/data/infoobjects/${bwEncodeSeg(characteristic.toUpperCase())}/hierarchies`,
   );
   return data ?? [];
 }

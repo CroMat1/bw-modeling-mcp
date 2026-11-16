@@ -1,4 +1,5 @@
 import type { BwClient } from '../bw-client.js';
+import { bwEncodeSeg } from '../bw-client.js';
 
 /**
  * The push interface is an ordinary BW REST endpoint and must travel the same
@@ -7,7 +8,7 @@ import type { BwClient } from '../bw-client.js';
  * both tools were dead on any centrally hosted deployment.
  */
 function pushBase(adsoName: string): string {
-  return `/sap/bw4/v1/push/dataStores/${encodeURIComponent(adsoName.toLowerCase())}`;
+  return `/sap/bw4/v1/push/dataStores/${bwEncodeSeg(adsoName.toLowerCase())}`;
 }
 
 /**

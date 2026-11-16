@@ -1,4 +1,4 @@
-import { BwClient, createClientFromEnv } from '../bw-client.js';
+import { BwClient, bwEncodeSeg, createClientFromEnv } from '../bw-client.js';
 
 // The manage datastore endpoints answer HTTP 415 to Accept: application/json; they
 // serve a vendor type and need the wildcard.
@@ -35,7 +35,7 @@ interface ManageResponse {
 }
 
 function datastoreUrl(adsoName: string): string {
-  return `/sap/bc/http/sap/bw4/v1/manage/datastores/${encodeURIComponent(adsoName.toLowerCase())}`;
+  return `/sap/bc/http/sap/bw4/v1/manage/datastores/${bwEncodeSeg(adsoName.toLowerCase())}`;
 }
 
 async function readDatastore(client: BwClient, adsoName: string): Promise<DatastoreInfo> {

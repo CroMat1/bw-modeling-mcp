@@ -1,4 +1,4 @@
-import { BwClient } from '../bw-client.js';
+import { BwClient, bwSourceSystem } from '../bw-client.js';
 
 const DMOD_ACCEPT = 'application/vnd.sap.bw.modeling.dmod-v1_0_0+xml';
 const BASE = '/sap/bw/modeling/dmod/8TRANSIENT';
@@ -160,15 +160,17 @@ export async function bwGetDataflow(
   // Build objectname param
   let encodedName: string;
   if (typeUpper === 'RSDS') {
-    const padded = objectName.toUpperCase().padEnd(30) + sourceSystem!.toUpperCase();
-    encodedName = padded.replace(/ /g, '+');
+    const padded = objectName.toUpperCase().padEnd(30) + bwSourceSystem(sourceSystem);
+    // The padding blanks travel as `+`, as before; every other character is percent-encoded,
+    // so `&`, `=` or `#` in the name cannot add or cut query parameters.
+    encodedName = encodeURIComponent(padded).replace(/%20/g, '+');
   } else {
     encodedName = encodeURIComponent(objectName.toUpperCase());
   }
 
   // Build query string
   const params: string[] = [
-    `objecttype=${typeUpper}`,
+    `objecttype=${encodeURIComponent(typeUpper)}`,
     `objectname=${encodedName}`,
   ];
 

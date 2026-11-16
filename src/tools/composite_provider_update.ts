@@ -4,6 +4,7 @@ import {
   createClientFromEnv,
   freshRead,
   bwSeg,
+  bwEncodeSeg,
   bwEscapeName,
 } from '../bw-client.js';
 import {
@@ -277,7 +278,7 @@ export async function bwUpdateCompositeProvider(
       const cached = providerViews.get(name);
       if (cached !== undefined) return cached;
       const result = await providerReader.get(
-        `/sap/bw/modeling/infoprov/${encodeURIComponent(bwEscapeName(name))}/a?view=dt`,
+        `/sap/bw/modeling/infoprov/${bwEncodeSeg(bwEscapeName(name))}/a?view=dt`,
         IPROV_ACCEPT
       );
       providerViews.set(name, result.body);
