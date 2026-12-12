@@ -182,7 +182,7 @@ import { bwCreatePlanningFilter, bwUpdatePlanningFilter, type CreatePlanningFilt
 import { bwListProcessChainRuns, bwGetProcessChainRunDetail, bwListProcessChainLastStatus } from './tools/process_chain_monitor.js';
 import { bwCreateProcessChain, bwUpdateProcessChain, bwActivateProcessChain, bwAddProcessChainErrorLinks, bwSwapProcessChainDtp, bwAppendProcessChainDtp, bwAddProcessChainProgram, bwAddProcessChainDecision, bwAddProcessChainPlanningSwitch, bwAddProcessChainEdge, bwRemoveProcessChainEdge, bwRemoveProcessChainStep, bwCreateDecisionVariant, CreateProcessChainParams, UpdateProcessChainParams, EdgeDef, EdgeStatus, TriggerEventConfig } from './tools/processchain_write.js';
 import { bwStartProcessChain, bwRestartProcessChainStep, MAX_WAIT_SECONDS } from './tools/process_chain_run.js';
-import { ConfirmTokens, PROD_OPS, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, prodPreflight, type ProdOp } from './prod-ops.js';
+import { ConfirmTokens, PROD_OPS, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, prodPreflight, withServerErrorHint, type ProdOp } from './prod-ops.js';
 import { bwCreateTransportTask } from './tools/transport.js';
 import { bwListBpfTemplates, bwListBpfTemplateVersions, bwGetBpfTemplate, bwGetBpfReportVariables, bwListBpfWebApplications } from './tools/bpf.js';
 import {
@@ -11447,7 +11447,7 @@ async function handleProdOp(
     }
     const refusal = prodTokens.consume(op, baseArgs, pre.snapshot, token);
     if (refusal) return { content: [{ type: 'text' as const, text: `Not run: ${refusal}` }], isError: true };
-    return handleToolCall({ params: { name: base, arguments: baseArgs } }, extra, { readOnly: false, state });
+    return withServerErrorHint(op, await handleToolCall({ params: { name: base, arguments: baseArgs } }, extra, { readOnly: false, state }));
   })
     .catch((err: unknown) => {
       if (err instanceof McpError) throw err;

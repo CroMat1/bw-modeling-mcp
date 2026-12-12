@@ -158,6 +158,29 @@ export class ConfirmTokens {
   }
 }
 
+// ── errore del server dopo la chiamata vera ──────────────────────────────────
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const SERVER_ERROR = /HTTP 5\d\d/;
+
+/**
+ * Un errore 5xx del sistema non dice che l'esecuzione non sia partita: il 12/12/2026 una ripetizione di passo ha risposto
+ * HTTP 500 MESSAGE_TYPE_UNKNOWN da ChainProcessRestart e subito dopo la chain risultava attiva. A un errore 5xx si aggiunge
+ * l'istruzione di rileggere lo stato prima di riprovare; un nuovo dry_run rifiuta comunque una chain gia' attiva.
+ */
+export function withServerErrorHint(op: ProdOp, result: ToolResult): ToolResult {
+  if (!result.isError) return result;
+  const text = result.content.map((c) => c.text).join('\n');
+  if (!SERVER_ERROR.test(text)) return result;
+  const what = op === 'run_dtp' ? 'the DTP requests' : 'the process chain log';
+  const hint =
+    `\n\nThe system answered with a server error, but the ${PROD_OPS[op].alias} call may have started anyway ` +
+    `(seen with SAP: HTTP 500 MESSAGE_TYPE_UNKNOWN, chain active right after). Do NOT retry: first re-read ${what} ` +
+    `with bw_monitor (environment prod). A new dry_run refuses a chain that is already running.`;
+  return { ...result, content: [...result.content, { type: 'text' as const, text: hint }] };
+}
+
 // ── stato prima dell'esecuzione ──────────────────────────────────────────────
 
 export interface Preflight {

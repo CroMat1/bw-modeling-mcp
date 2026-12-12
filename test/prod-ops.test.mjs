@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
-  ConfirmTokens, PROD_ALIASES, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv,
+  ConfirmTokens, PROD_ALIASES, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, withServerErrorHint,
 } from '../dist/prod-ops.js';
 
 const PROD = { BW_PROD_URL: 'http://127.0.0.1:9', BW_PROD_USER: 'u', BW_PROD_PASSWORD: 'p', BW_ALLOWED_ENVS: 'prod' };
@@ -199,4 +199,17 @@ test('BW_PROD_OPS con un valore sconosciuto: il server non parte', async () => {
   });
   assert.notEqual(code, 0);
   assert.notEqual(code, 'timeout');
+});
+
+test('un errore 5xx dopo la chiamata vera dice di rileggere lo stato prima di riprovare', () => {
+  const e500 = { content: [{ type: 'text', text: 'Error: Repeat step 6-1 of CHAIN_A/LOG1: POST /x -> HTTP 500\n<error>MESSAGE_TYPE_UNKNOWN</error>' }], isError: true };
+  const out = withServerErrorHint('restart_step', e500);
+  assert.equal(out.content.length, 2);
+  assert.match(out.content[1].text, /Do NOT retry/);
+  assert.match(out.content[1].text, /process chain log/);
+  assert.match(withServerErrorHint('run_dtp', e500).content[1].text, /DTP requests/);
+  const e403 = { content: [{ type: 'text', text: 'Error: HTTP 403 forbidden' }], isError: true };
+  assert.equal(withServerErrorHint('start_chain', e403), e403);
+  const ok = { content: [{ type: 'text', text: 'Repair triggered [success] HTTP 500 nel testo ma non errore' }] };
+  assert.equal(withServerErrorHint('restart_step', ok), ok);
 });
