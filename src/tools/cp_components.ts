@@ -1,7 +1,15 @@
 import { XMLParser } from 'fast-xml-parser';
 import { BwClient, bwSeg, stripInfoAreaSentinel } from '../bw-client.js';
-import { ckfAccept, rkfAccept, structureAccept, variableAccept, parseExceptionAggregation } from './query.js';
-import { parseDecimal, userDecimalSeparator } from './variable.js';
+import {
+  ckfAccept,
+  rkfAccept,
+  structureAccept,
+  variableAccept,
+  parseExceptionAggregation,
+  parseMemberCalculation,
+  parseMemberPlanning,
+} from './query.js';
+import { parseDecimal, userDecimalSeparator, parseDefaultValues, parseHierarchyDefault } from './variable.js';
 
 // ── XML Parser ───────────────────────────────────────────────────────────────
 
@@ -229,6 +237,64 @@ function buildDependencies(
   }));
 }
 
+const isTrue = (v: unknown): boolean => v === true || v === 'true';
+
+/** Folder and the display settings of a reusable key figure that differ from the default. */
+function measureSettings(mainComp: Record<string, unknown>, member: Record<string, unknown> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const folder = mainComp['@_folder'];
+  if (folder !== undefined && folder !== '') out['folder'] = String(folder);
+  if (!member) return out;
+  const props = memberProperties(member);
+  // On a classic release the member of a reusable key figure repeats the component name here.
+  delete props['technical_name'];
+  if (Object.keys(props).length > 0) out['properties'] = props;
+  return out;
+}
+
+/** The display and planning settings of a member that differ from the default, in the names the write tools take. */
+function memberProperties(member: Record<string, unknown>, localMemberMap?: Map<string, string>): Record<string, unknown> {
+  const props: Record<string, unknown> = {};
+  const own = (tag: string): Record<string, unknown> | undefined => {
+    const el = member[`Qry:${tag}`];
+    return el && typeof el === 'object' && !isTrue((el as Record<string, unknown>)['@_default'])
+      ? (el as Record<string, unknown>)
+      : undefined;
+  };
+  const decimals = own('decimals')?.['@_number'];
+  if (decimals !== undefined) props['decimals'] = Number(decimals);
+  const scaling = own('scaling')?.['@_number'];
+  if (scaling !== undefined) props['scaling'] = Number(scaling);
+  const sign = own('signInversion');
+  if (sign && isTrue(sign['@_invert'])) props['sign_inversion'] = true;
+  const emphasize = own('emphasize');
+  if (emphasize && isTrue(emphasize['@_emphasize'])) props['emphasize'] = true;
+  const hidden = own('hidden')?.['@_type'];
+  if (hidden !== undefined) props['hidden'] = String(hidden);
+  if (isTrue(member['@_constSelection'])) props['constant_selection'] = true;
+  for (const kind of ['currency', 'unit'] as const) {
+    const conversion = own(`${kind}Conversion`);
+    if (!conversion?.['@_type']) continue;
+    const target = conversion['@_target'];
+    props[`${kind}_conversion`] = { type: String(conversion['@_type']), ...(target !== undefined && target !== '' ? { target: String(target) } : {}) };
+  }
+  const planning = parseMemberPlanning(member, localMemberMap);
+  if (planning?.['inputMode'] !== undefined && planning['inputMode'] !== 'default') props['input_mode'] = planning['inputMode'];
+  if (planning?.['disaggregation'] !== undefined && planning['disaggregation'] !== 'default') {
+    props['disaggregation'] = planning['disaggregation'];
+    if (planning['disaggregationReference']) props['disaggregation_reference'] = planning['disaggregationReference'];
+    if (planning['disaggregationDataExtension']) props['disaggregation_data_extension'] = planning['disaggregationDataExtension'];
+  }
+  const technicalName = member['Qry:mapName'];
+  if (technicalName !== undefined && technicalName !== '') props['technical_name'] = String(technicalName);
+  if (member['Qry:childMembers'] !== undefined) props['node_expanded'] = isTrue(member['Qry:nodeExpanded']);
+  const calculation = parseMemberCalculation(member['Qry:calculation'] as Record<string, unknown> | undefined);
+  if (calculation) props['calculation'] = calculation;
+  const collision = member['@_formulaCollision'];
+  if (collision !== undefined && collision !== 'none') props['formula_collision'] = String(collision);
+  return props;
+}
+
 // ── bw_get_ckf ───────────────────────────────────────────────────────────────
 
 export async function bwGetCkf(client: BwClient, componentName: string): Promise<string> {
@@ -265,6 +331,7 @@ export async function bwGetCkf(client: BwClient, componentName: string): Promise
       provider_name: providerName,
       component_type: 'CKF',
       ...extractMetadata(mainComp),
+      ...measureSettings(mainComp, member),
       formula,
       formula_tree: formulaTree,
       // null rather than absent, so "standard aggregation" is a stated fact and not a gap.
@@ -304,7 +371,15 @@ export async function bwGetRkf(client: BwClient, componentName: string): Promise
     operator: string;
     exclude: boolean;
     values: string[];
+    high?: string;
+    variable?: string;
+    hierarchy?: string;
+    constant_selection?: boolean;
   }> = [];
+  const variableNames = new Map<string, string>();
+  for (const sc of subComponents) {
+    if (sc['@_xsi:type'] === 'Qry:Variable') variableNames.set(String(sc['@_id']), String(sc['@_technicalName'] ?? sc['@_id']));
+  }
 
   for (const g of groups) {
     const infoObject = (g['@_infoObject'] as string) ?? '';
@@ -333,11 +408,20 @@ export async function bwGetRkf(client: BwClient, componentName: string): Promise
           (fromValue?.['@_internalValue'] as string) ??
           (fromValue?.['Qry:value'] as string) ??
           '';
+        const toValue = token['Qry:toValue'] as Record<string, unknown> | undefined;
+        const isNode = token['@_selectionType'] === 'nodes';
+        // On a hierarchy node the upper bound holds the node's InfoObject, not a value.
+        const high = isNode ? undefined : ((toValue?.['@_internalValue'] as string) ?? (toValue?.['Qry:value'] as string));
+        const variableId = token['@_variable'] as string | undefined;
         filters.push({
           infoObject,
           operator: (token['@_operator'] as string) ?? '',
           exclude: token['@_exclude'] === 'true' || token['@_exclude'] === true,
-          values: internalValue ? [internalValue] : [],
+          values: internalValue ? [String(internalValue)] : [],
+          ...(high !== undefined && high !== '' ? { high: String(high) } : {}),
+          ...(variableId ? { variable: variableNames.get(variableId) ?? variableId } : {}),
+          ...(isNode && token['@_hierarchyName'] ? { hierarchy: String(token['@_hierarchyName']) } : {}),
+          ...(isTrue(g['@_constantSelection']) ? { constant_selection: true } : {}),
         });
       }
     }
@@ -353,6 +437,7 @@ export async function bwGetRkf(client: BwClient, componentName: string): Promise
       provider_name: providerName,
       component_type: 'RKF',
       ...extractMetadata(mainComp),
+      ...measureSettings(mainComp, member),
       base_measure: baseMeasure,
       filters,
       dependency_count: dependencies.length,
@@ -407,7 +492,7 @@ function parseMember(
   } else {
     const groups = ensureArray(member['Qry:groups']) as Record<string, unknown>[];
     let referencedComponent: string | undefined;
-    const characteristicFilters: Array<{ infoObject: string; values: string[] }> = [];
+    const characteristicFilters: Array<{ infoObject: string; values: string[]; constant_selection?: boolean }> = [];
 
     for (const g of groups) {
       const infoObject = (g['@_infoObject'] as string) ?? '';
@@ -434,13 +519,18 @@ function parseMember(
             return (fv?.['@_internalValue'] as string) ?? (fv?.['Qry:value'] as string) ?? '';
           })
           .filter(Boolean);
-        if (values.length > 0) characteristicFilters.push({ infoObject, values });
+        if (values.length > 0) {
+          characteristicFilters.push({ infoObject, values, ...(isTrue(g['@_constantSelection']) ? { constant_selection: true } : {}) });
+        }
       }
     }
 
     if (referencedComponent !== undefined) result['referenced_component'] = referencedComponent;
     if (characteristicFilters.length > 0) result['characteristic_filters'] = characteristicFilters;
   }
+
+  const properties = memberProperties(member, localMemberMap);
+  if (Object.keys(properties).length > 0) result['properties'] = properties;
 
   const childMembersRaw = ensureArray(member['Qry:childMembers']) as Record<string, unknown>[];
   if (childMembersRaw.length > 0) {
@@ -482,6 +572,8 @@ export async function bwGetStructure(client: BwClient, componentName: string): P
       technical_name: technicalName,
       description,
       provider_name: providerName,
+      visibility: (mainComp['Qry:visibility'] as string | undefined) ?? 'Standard',
+      suppress_zeros: mainComp['@_suppressZeros'] === 'true' || mainComp['@_suppressZeros'] === true,
       ...extractMetadata(mainComp),
       members,
       dependency_count: dependencies.length,
@@ -575,6 +667,7 @@ export async function bwGetVariable(
 
   const variableType = textOf(mainComp['Qry:type']);
   const formula = variableType === 'Formula' ? await formulaVariableDetails(client, mainComp, body) : {};
+  const defaultValues = parseDefaultValues(body);
 
   return JSON.stringify(
     {
@@ -590,14 +683,17 @@ export async function bwGetVariable(
       ready_for_input: mainComp['@_readyForInput'] === 'true' || mainComp['@_readyForInput'] === true,
       reusable: mainComp['@_reusable'] === 'true' || mainComp['@_reusable'] === true,
       ...(replacementPathType ? { replacement_path: replacementPathType } : {}),
-      ...(variableType === 'Text' && replacementPathType
+      ...(replacementPathType && (variableType === 'Text' || variableType === 'Formula' || replacementPath?.['@_name'])
         ? {
+            ...(variableType === 'Formula' && mainComp['@_attribute'] ? { replacement_attribute: String(mainComp['@_attribute']) } : {}),
             replacement_interval: (replacementPath?.['@_interval'] as string) ?? '',
             offset_start: Number(replacementPath?.['@_offsetStart'] ?? 0),
             offset_length: Number(replacementPath?.['@_offsetLength'] ?? 0),
             ...(replacementPath?.['@_name'] ? { replacement_variable: replacementPath['@_name'] } : {}),
           }
         : {}),
+      ...(variableType === 'CharacteristicValue' && defaultValues.length > 0 ? { default_values: defaultValues } : {}),
+      ...(variableType === 'Hierarchy' || variableType === 'HierarchyNodes' ? parseHierarchyDefault(body) : {}),
       ...(hierarchyName ? { hierarchy_name: hierarchyName } : {}),
       ...(hierarchyVersion ? { hierarchy_version: hierarchyVersion } : {}),
       ...(hierarchyDateTo ? { hierarchy_date_to: hierarchyDateTo } : {}),

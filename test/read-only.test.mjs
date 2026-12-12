@@ -1,5 +1,10 @@
-// Modalita' sola lettura (BW_READ_ONLY). Nessun contatto con SAP: il server parte senza
-// BW_URL/credenziali e con BW_PLATFORM=bw4, che salta la rilevazione della piattaforma.
+// Sola lettura. Nessun contatto con SAP: il server parte senza credenziali, oppure con un URL
+// su 127.0.0.1:9 dove non risponde nessuno, e con BW_PLATFORM=bw4.
+//
+// Dal ramo feat/rifondazione-due-ambienti la sola lettura e' per ambiente (src/environments.ts):
+// PROD sempre, DEV salvo BW_DEV_READ_ONLY=0. BW_READ_ONLY=0 non apre piu' niente. I test che
+// prima spegnevano la sola lettura con BW_READ_ONLY=0 ora configurano un DEV scrivibile (DEV_WRITABLE),
+// e quelli che chiamano scritture configurano un PROD con le variabili vecchie (LEGACY_PROD).
 // Nota: la cartella `tests/` e' nel .gitignore del progetto upstream, per questo si usa `test/`.
 //
 // Dalla v2.0.0 la superficie di default e' "focused" (BW_TOOL_MODE non impostata): una ventina
@@ -16,11 +21,16 @@ import {
   applyServerMode,
   focusedToolAnnotations,
   isReadOnlyTool,
-  readOnlyMode,
   readOnlyRefusal,
   toolAnnotations,
 } from '../dist/scopes.js';
 import { FOCUSED_TOOLS } from '../dist/surface/focused.js';
+import { environmentReadOnly } from '../dist/environments.js';
+
+/** Un DEV scrivibile su un indirizzo dove non risponde nessuno: i tool di scrittura tornano nell'elenco. */
+const DEV_WRITABLE = { BW_DEV_URL: 'http://127.0.0.1:9', BW_DEV_USER: 'u', BW_DEV_PASSWORD: 'p', BW_DEV_READ_ONLY: '0' };
+/** Le variabili vecchie: valgono come PROD, in sola lettura. */
+const LEGACY_PROD = { BW_URL: 'http://127.0.0.1:9', BW_USER: 'u', BW_PASSWORD: 'p' };
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const entry = path.join(root, 'dist', 'stdio.js');
@@ -92,20 +102,39 @@ function probe(extraEnv, calls = []) {
 const NEW_WRITES = ['bw_check', 'bw_create_open_hub', 'bw_update_open_hub', 'bw_restart_process_chain_step'];
 
 /** Tool focused che possono comparire in sola lettura: hanno almeno un membro di lettura. */
-const FOCUSED_READ_NAMES = new Set(['bw_read', 'bw_find', 'bw_monitor', 'bw_query_data', 'bw_data', 'bw_manage', 'bw_describe']);
+const FOCUSED_READ_NAMES = new Set(['bw_read', 'bw_find', 'bw_monitor', 'bw_query_data', 'bw_data', 'bw_manage', 'bw_simulate_dtp', 'bw_describe']);
 
-const WRITE_PATTERN = /^bw_(create|update|delete|activate|run|start|push|set|change|move|unlock|save|remove|add|append|swap|restart|check)_|^bw_(delete|activate|unlock|check|run)$|^bw_write_/;
+const WRITE_PATTERN = /^bw_(create|update|delete|activate|run|start|push|set|change|move|unlock|save|remove|add|append|swap|restart|check|generate|validate|copy|edit|new|approve|reject|reopen|suspend|resume|reset|finalize|archive|complete)_|^bw_(delete|activate|unlock|check|run)$|^bw_write_/;
+
+// Letture col nome di una scrittura, verificate nel sorgente (merge upstream v2.3 del 12/12/2026): GET su
+// /sap/bw/modeling/comp/checkrepair, solo il controllo, nessuna riparazione.
+const READS_WITH_WRITE_NAME = new Set(['bw_check_query_component']);
+
+// Letture nuove di upstream v2.2-v2.3 (scopes.ts) e scritture nuove che la sola lettura deve tenere fuori.
+const UPSTREAM_23_READS = ['bw_check_query_component', 'bw_get_key_figure_folders', 'bw_get_bpf_instance', 'bw_get_bpf_monitor',
+  'bw_get_bpf_report_variables', 'bw_get_bpf_template', 'bw_list_bpf_instances', 'bw_list_bpf_reopen_activities',
+  'bw_list_bpf_template_versions', 'bw_list_bpf_templates', 'bw_list_bpf_todo', 'bw_list_bpf_web_applications'];
+const UPSTREAM_23_WRITES = ['bw_validate_bpf_template', 'bw_start_bpf_instance', 'bw_delete_bpf_instance', 'bw_generate_query',
+  'bw_update_query_conditions', 'bw_update_key_figure_folders', 'bw_copy_query_component', 'bw_update_transformation_settings',
+  'bw_add_process_chain_decision', 'bw_complete_bpf_activity'];
 
 // ── Unita' ────────────────────────────────────────────────────────────────────
 
-test('readOnlyMode: attivo per default, spento solo da "0" o "false"', () => {
-  assert.equal(readOnlyMode({}), true);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: '' }), true);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: '1' }), true);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: 'no' }), true);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: '0' }), false);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: 'false' }), false);
-  assert.equal(readOnlyMode({ BW_READ_ONLY: ' FALSE ' }), false);
+test('sola lettura per ambiente: DEV attiva per default e spenta solo da BW_DEV_READ_ONLY 0/false; PROD sempre', () => {
+  assert.equal(environmentReadOnly('dev', {}), true);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: '' }), true);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: '1' }), true);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: 'no' }), true);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: '0' }), false);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: 'false' }), false);
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: ' FALSE ' }), false);
+  // BW_READ_ONLY: un valore vero chiude anche DEV; 0 non apre niente
+  assert.equal(environmentReadOnly('dev', { BW_DEV_READ_ONLY: '0', BW_READ_ONLY: '1' }), true);
+  assert.equal(environmentReadOnly('dev', { BW_READ_ONLY: '0' }), true);
+  // PROD: nessuna variabile la apre
+  for (const env of [{}, { BW_READ_ONLY: '0' }, { BW_PROD_READ_ONLY: '0' }, { BW_DEV_READ_ONLY: '0' }, { BW_READ_ONLY: 'false', BW_PROD_READ_ONLY: 'false' }]) {
+    assert.equal(environmentReadOnly('prod', env), true, JSON.stringify(env));
+  }
 });
 
 test('un tool sconosciuto e\' una scrittura', () => {
@@ -201,7 +230,7 @@ test('stdio, full, read-only: tools/list senza scritture', async () => {
   assert.ok(names.length > 0);
   for (const t of tools) {
     assert.ok(isReadOnlyTool(t.name), `scrittura esposta in read-only: ${t.name}`);
-    assert.ok(!WRITE_PATTERN.test(t.name), `nome da scrittura esposto in read-only: ${t.name}`);
+    if (!READS_WITH_WRITE_NAME.has(t.name)) assert.ok(!WRITE_PATTERN.test(t.name), `nome da scrittura esposto in read-only: ${t.name}`);
     assert.equal(t.annotations?.readOnlyHint, true, `${t.name} senza readOnlyHint`);
     assert.equal(t.annotations?.destructiveHint, false);
   }
@@ -213,9 +242,9 @@ test('stdio, full, read-only: tools/list senza scritture', async () => {
   assert.doesNotMatch(init.instructions, /Focused tool surface/);
 });
 
-test('stdio, full, BW_READ_ONLY=0: tools/list con le scritture e annotate', async () => {
+test('stdio, full, DEV scrivibile: tools/list con le scritture e annotate', async () => {
   const ro = await probe({ BW_TOOL_MODE: 'full', BW_READ_ONLY: '1' });
-  const full = await probe({ BW_TOOL_MODE: 'full', BW_READ_ONLY: '0' });
+  const full = await probe({ BW_TOOL_MODE: 'full', ...DEV_WRITABLE });
   const names = full.tools.map((t) => t.name);
   assert.ok(full.tools.length > ro.tools.length);
   for (const w of ['bw_delete', 'bw_run_dtp', 'bw_start_process_chain', 'bw_push_data', 'bw_create_transport_task', 'bw_create_adso', ...NEW_WRITES]) {
@@ -284,17 +313,17 @@ function assertRefused(results, calls) {
   results.forEach((r, i) => {
     const what = `${calls[i].name} ${JSON.stringify(calls[i].arguments)}`;
     assert.ok(r.error, `${what}: attesa una risposta d'errore, arrivato ${JSON.stringify(r.result)?.slice(0, 200)}`);
-    assert.match(r.error.message, /read-only mode \(BW_READ_ONLY\)/, what);
+    assert.match(r.error.message, /read-only mode \(PROD is always read-only\)/, what);
   });
 }
 
 test('stdio, focused, read-only: le scritture chiamate per nome sono rifiutate', async () => {
-  const { results } = await probe({}, FOCUSED_WRITE_CALLS);
+  const { results } = await probe(LEGACY_PROD, FOCUSED_WRITE_CALLS);
   assertRefused(results, FOCUSED_WRITE_CALLS);
 });
 
 test('stdio, full, read-only: le scritture chiamate per nome sono rifiutate', async () => {
-  const { results } = await probe({ BW_TOOL_MODE: 'full' }, FULL_WRITE_CALLS);
+  const { results } = await probe({ BW_TOOL_MODE: 'full', ...LEGACY_PROD }, FULL_WRITE_CALLS);
   assertRefused(results, FULL_WRITE_CALLS);
 });
 
@@ -307,8 +336,8 @@ test('stdio, focused, read-only: bw_describe risponde senza SAP e non elenca scr
   }
 });
 
-test('stdio, focused, BW_READ_ONLY=0: tornano i tool di scrittura, annotati', async () => {
-  const { tools } = await probe({ BW_READ_ONLY: '0' });
+test('stdio, focused, DEV scrivibile: tornano i tool di scrittura, annotati', async () => {
+  const { tools } = await probe(DEV_WRITABLE);
   const names = tools.map((t) => t.name);
   for (const w of ['bw_activate', 'bw_delete', 'bw_run', 'bw_write_open_hub', 'bw_write_adso']) {
     assert.ok(names.includes(w), `${w} deve esserci`);
@@ -318,4 +347,19 @@ test('stdio, focused, BW_READ_ONLY=0: tornano i tool di scrittura, annotati', as
   assert.equal(activate.annotations.readOnlyHint, false);
   assert.equal(activate.annotations.destructiveHint, true);
   assert.equal(tools.find((t) => t.name === 'bw_read').annotations.readOnlyHint, true);
+});
+
+test('upstream v2.3: letture nuove in sola lettura, scritture nuove rifiutate e annotate', async () => {
+  for (const t of UPSTREAM_23_READS) assert.equal(isReadOnlyTool(t), true, t);
+  for (const t of UPSTREAM_23_WRITES) {
+    assert.equal(isReadOnlyTool(t), false, t);
+    assert.match(readOnlyRefusal(t, {}, 'full') ?? '', /read-only mode/, t);
+  }
+  assert.equal(toolAnnotations('bw_delete_bpf_instance').destructiveHint, true);
+  assert.equal(toolAnnotations('bw_start_bpf_instance').destructiveHint, true);
+  assert.equal(toolAnnotations('bw_create_bpf_template').destructiveHint, false);
+  const { tools } = await probe({ BW_TOOL_MODE: 'full' });
+  const names = new Set(tools.map((t) => t.name));
+  for (const t of UPSTREAM_23_READS) assert.ok(names.has(t), `lettura nuova assente in read-only: ${t}`);
+  for (const t of UPSTREAM_23_WRITES) assert.ok(!names.has(t), `scrittura nuova esposta in read-only: ${t}`);
 });

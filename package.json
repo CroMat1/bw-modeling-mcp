@@ -1,14 +1,16 @@
 {
   "name": "bw-modeling-mcp",
-  "version": "2.0.0",
+  "version": "2.3.0",
   "description": "MCP server for agentic AI-assisted development in SAP BW/4HANA",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "bw-modeling-mcp": "dist/stdio.js"
+    "bw-modeling-mcp": "dist/stdio.js",
+    "bw-bridge-abap-mcp": "dist/bridge-abap.js"
   },
   "files": [
     "dist/",
+    "skills/",
     "README.md",
     "TOOLS.md",
     "ARCHITECTURE.md",
@@ -33,15 +35,19 @@
     "start": "node dist/stdio.js",
     "dev": "tsc && node dist/stdio.js",
     "start:http": "node dist/http.js",
+    "start:bridge-abap": "node dist/bridge-abap.js",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@arc-mcp/xsuaa-auth": "^1.2.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "ajv": "^8.20.0",
     "axios": "^1.7.0",
     "express": "^5.2.1",
-    "fast-xml-parser": "^4.3.0"
+    "express-rate-limit": "^8.7.4",
+    "fast-xml-parser": "^5.12.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^1.8.0",

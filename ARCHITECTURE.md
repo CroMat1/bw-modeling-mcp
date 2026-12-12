@@ -103,9 +103,19 @@ would block every later change of the object until the session times out.
 
 Arguments a writing tool does not declare are refused before any request goes to BW
 (`src/arguments.ts`). Handlers read the parameters they know, so anything else used to vanish
-while the save still reported success. Only top-level names are checked; nested objects are
-validated where they are interpreted. Read tools are not checked: an ignored argument there
-changes no data.
+while the save still reported success. Only top-level names are checked. Read tools are not
+checked: an ignored argument there changes no data.
+
+Every call is then validated against the schema the tool publishes (`src/validate-arguments.ts`):
+the handlers read their arguments with type assertions, which check nothing at run time, so the
+schema is enforced before a handler runs. Nothing is converted; a value of the wrong type is
+refused with the parameter named. In the focused mode the call is resolved to its full tool
+first, so the schema that applies is the one of the operation, not of the tool that stands
+for it.
+
+`tools/list` adds a title and the MCP behaviour hints to every tool
+(`src/tool-presentation.ts`). The hints come from the scope classification, so what a tool is
+said to do and who may call it cannot drift apart.
 
 ---
 
@@ -204,14 +214,25 @@ src/
 ├── index.ts              # createServer() — tool definitions and dispatch; a run-as-main guard also makes it a valid stdio entry
 ├── stdio.ts              # stdio transport entry point (default bin) — one process, one user, no auth
 ├── http.ts               # HTTP transport entry point (SAP BTP Cloud Foundry) — Express + XSUAA OAuth, a fresh per-request BW client
+├── auth.ts               # OAuth endpoints in front of /mcp: redirect allowlist, client credentials in the header,
+│                         # refresh tokens bound to their client, rate limits that fit shared addresses
+├── refresh-binding.ts    # sealing a refresh token to the client it was issued to
+├── redirect-allowlist.ts # the known redirect URIs and the strict mode that limits registration to them
+├── transport-guard.ts    # Host and Origin check and the per-user rate limit of /mcp
+├── redact.ts             # errors sent to a remote caller: backend address taken out, response documents reduced to their message
+├── request-path.ts       # every request to BW checked for relative segments and foreign addresses before it is sent
 ├── destination.ts        # builds a BwClient from a BTP destination (PrincipalPropagation or BasicAuthentication)
 ├── request-context.ts    # AsyncLocalStorage holding the per-request BW client under principal propagation
 ├── scopes.ts             # read/write scope classification and tools/list filtering for XSUAA role-based access
+├── skills.ts             # skills over MCP (io.modelcontextprotocol/skills): skills/ read once, manifest with
+│                         # sha256 and size, skills/list, skills/get, skill:// resources
 ├── surface/
 │   └── focused.ts        # the focused tool surface: operation table, schema derivation, call resolution, bw_describe
 ├── soap-rfc.ts           # calling an RFC-enabled function module over /sap/bc/soap/rfc, with a clear
 │                         # message when the ICF service is inactive
 ├── arguments.ts          # refusal of undeclared arguments to writing tools
+├── validate-arguments.ts # every call checked against the schema its tool publishes
+├── tool-presentation.ts  # title and MCP behaviour hints of the listed tools
 ├── platform.ts           # BW/4HANA vs classic BW detection and the platform half of the tools/list filter
 ├── classic-writes.ts     # per-write-tool status on a classic release, printed by bw_system_profile
 ├── bw-client.ts          # HTTP client (CSRF, session, lock/unlock, GET/PUT/POST/rawGet/rawPost/rawPut)
@@ -220,6 +241,8 @@ src/
     ├── adso.ts           # bw_get_adso, bw_create_adso, bw_update_adso
     ├── adso_data.ts      # bw_set_adso_planning_mode, bw_delete_adso_data_selective — BW/4HANA
     │                     # manage API for the runtime state and the data of an aDSO
+    ├── adso_structure.ts # update_structure of bw_update_adso — indexes, hash key, field groups,
+    │                     # plain-field changes and the rules that carry existing data; no I/O
     ├── afo_workbook_save.ts # bw_save_afo_workbook — RSAO_BICS_SAVE with the where-used list read from
     │                        # the AfO definition in the file, RSOBJS_ALTER_NODE_REFS for the role menu,
     │                        # RSAO_BICS_CLOSE to release the edit lock; all over SOAP RFC
@@ -227,10 +250,27 @@ src/
     │                     # over SOAP RFC, no lock) — RSAOOBJ / RSAOOBJXREF through ADT DataPreview,
     │                     # query element UIDs resolved via RSZELTDIR, role menus from the
     │                     # RAAOE nodes in AGR_HIER (workbook name in SAP_GUID)
+    ├── bpf.ts            # BPC Business Process Flows: the InA repository protocol (sorted keys, answers
+    │                     # judged by their body), the reduced write form of a template, the nested
+    │                     # workspace and its actions, variable and web application properties; the reads
+    │                     # bw_list_bpf_templates, bw_list_bpf_template_versions, bw_get_bpf_template,
+    │                     # bw_get_bpf_report_variables, bw_list_bpf_web_applications
+    ├── bpf_instance.ts   # process instances and activity instances: monitor, to-dos, create, state
+    │                     # changes, owner, complete / reopen / approve / reject
+    ├── bpf_write.ts      # changes to a template draft: header, versions, activation, activities with
+    │                     # their workspace, actions, R3TR BBPF onto a transport request
     ├── composite_provider.ts # bw_get_composite_provider, bw_create_composite_provider,
     │                     # bw_update_composite_provider — inputs, mappings, joins, field
     │                     # groups, name usage, settings
+    ├── composite_provider_nodes.ts # view nodes of a CompositeProvider — insert_node, remove_node and
+    │                     # the node every other action works on
+    ├── composite_provider_temporal.ts # update_temporal_join — the temporal join section, written
+    │                     # anew from the choices per input
     ├── composite_provider_update.ts # bw_update_composite_provider — add_field, remove_field
+    ├── component_copy.ts # bw_copy_query_component — a reusable component under a new name;
+    │                     # bw_generate_query — regenerate the runtime object (comp/generate)
+    ├── component_folders.ts # bw_get_key_figure_folders, bw_update_key_figure_folders — the
+    │                     # folder tree of the reusable key figures of a provider (comp/tree)
     ├── cp_components.ts  # bw_get_ckf, bw_get_rkf, bw_get_structure, bw_get_variable
     ├── cto.ts            # bw_change_package — package reassignment via /sap/bw/modeling/cto/write;
     │                     # bw_list_changeable_transports — transport state via cto/check
@@ -244,11 +284,19 @@ src/
     │                     # bw_update_structure, bw_update_variable — the reusable query
     │                     # components, each on its own resource, written read-modify-write
     ├── dtp.ts            # bw_get_dtp, bw_get_dtps, bw_create_dtp, bw_run_dtp, bw_update_dtp, bw_set_dtp_filter_routine
+    ├── dtp_simulation.ts # bw_get_dtp_simulation_fields, bw_simulate_dtp — customer ICF service for DTP
+    │                     # simulation (default /sap/bc/zbw_dtp_sim): filters, grain check, row ceiling, verdicts
+    ├── zservice.ts       # JSON calls to customer ICF services under /sap/bc/ through the same BwClient:
+    │                     # configurable path, sap-client in the query string, HTTP refusals classified
+    ├── output_file.ts    # output_path of bw_simulate_dtp and bw_query_flat: the answer in an envelope with its
+    │                     # provenance, written inside BW_OUTPUT_ROOT under the rules of the Datasphere server
     ├── hierarchy.ts      # bw_get_hierarchy, bw_create_hierarchy, bw_update_hierarchy,
     │                     # bw_delete_hierarchy — BW/4HANA data API, nodes as change log,
     │                     # each write in a logon of its own
     ├── infoarea.ts       # bw_get_infoarea, bw_create_infoarea, bw_move_object
     ├── infoobject.ts     # bw_get_infoobject, bw_create_infoobject, bw_update_infoobject
+    ├── infoobject_properties.ts # general and query settings of bw_update_infoobject — plain
+    │                     # edits of the document with the rules of the modeling tools; no I/O
     ├── infosource.ts     # bw_get_infosource, bw_create_infosource, bw_update_infosource
     ├── metadata_apd.ts   # the ANPR reader behind bw_read_metadata_tables: the analysis
     │                     # process XML in RSANT_PROCESS, parsed into nodes and edges and
@@ -260,6 +308,9 @@ src/
     ├── metadata_chainlog.ts # the RSPCLOG reader behind bw_read_metadata_tables: run
     │                     # history (RSPCLOGCHAIN), the steps of one run (RSPCPROCESSLOG)
     │                     # and the last status per chain for a name pattern
+    ├── metadata_reqmess.ts # errors of red InfoPackage requests for the ISIP and RSPCLOG
+    │                     # readers: E and A messages (RSMONMESS) with their text (T100)
+    │                     # and the file a request read (RSSELDONE)
     ├── conversion_type.ts # bw_get_conversion_type, bw_create_conversion_type — currency
     │                     # translation (CTRT) and unit conversion types (UOMT): shell POST, then
     │                     # PUT on /a, saved active
@@ -312,12 +363,23 @@ src/
     │                     # bw_create_query — create empty or as a full copy (copy_from)
     ├── query_update.ts   # bw_update_query_layout, bw_update_query_filter,
     │                     # bw_update_query_key_figures, bw_update_query_settings
+    ├── query_reusable_filter.ts # the reusable filter a query uses: the filter as an element inside
+    │                     # the query's own filter, and the links from the query's selections to it
+    ├── query_check.ts    # bw_check_query_component — consistency check of a query or reusable
+    │                     # component, and the note about linked copies after a change
     ├── query_characteristic.ts # bw_update_query_characteristic — per-characteristic display and
     │                     # access properties of the rows/columns/free areas
     ├── query_cells.ts    # bw_update_query_cells — reference, formula and help cells of a query
     │                     # with two structures (Qry:gridCells / Qry:helpCells)
     ├── query_exceptions.ts # bw_update_query_exceptions — exceptions (Qry:exceptions) of a query
+    ├── query_conditions.ts # bw_update_query_conditions — conditions (Qry:conditions) of a query
+    ├── query_cleanup.ts  # embedded components nothing refers to any more, dropped on every save
+    ├── query_priorities.ts # Qry:priorities — which setting applies where two structures meet
+    ├── query_runtime.ts  # runtime properties of a query, checked against rules/qprops
+    ├── query_conversion.ts # currency translation and unit conversion of structure members, checked against the provider's conversion types
     ├── reporting.ts      # bw_query_data, bw_get_filter_values — BICS reporting endpoint (/sap/bw/modeling/comp/reporting)
+    ├── query_api.ts      # bw_query_flat — customer ICF service for flat query execution (default
+    │                     # /sap/bc/zbw_query_api): variables by name, layout, filter tree, paging, filter check
     ├── query_statistics.ts # bw_query_statistics and bw_query_data with_statistics — RSDDSTAT* through
     │                     # ADT DataPreview; every statement fixed, escaped and within 255 characters
     ├── remodeling.ts     # bw_list_remodeling_requests, bw_get_remodeling_request,
@@ -422,6 +484,19 @@ system serves a lower resource version than the fallback.
 | Unit Conversion Type | `/sap/bw/modeling/uomt/{name}` (as for a currency translation type) | `uomt-v1_0_0+xml` |
 | Planning Filter | `/sap/bw/modeling/filter/{name}/a` (a query document whose main component is the filter; create: compexist for the component id, lock on `/comp/enq/{name}` with CREA, POST the shell, unlock; change: lock, PUT, unlock; delete: lock DELE, DELETE, unlock) | `filter-v1_9_0+xml` |
 
+### Business Process Flow Endpoints
+
+BPC Business Process Flows use the services of the BPC web client, not `/sap/bw/modeling`. All of them answer HTTP 200 for failures as well.
+
+| Operation | Endpoint |
+|---|---|
+| Templates, process instances, activity instances | `POST /sap/bw/ina/GetResponse` — body `{"Analytics":{"Modeling":{"Action":…,"Appset_id":…,"What":"TMPL"\|"INST"\|"ACTY",…}}}`, keys sorted on every level |
+| Workspace of an activity: read | `GET /sap/bw/cs/ps/{environment}/{resourceId}?conn_type=pak&action=get_details` |
+| Workspace: save (the whole resource goes back) | `POST /sap/bw/cs/ps/{environment}/{resourceId}?conn_type=pak&action=update_details` |
+| Workspace: create | `PUT /sap/bw/cs/ps/{environment}?conn_type=pak&action=create` |
+| Variables of a workbook (`type=00`) or query (`type=01`) | `GET /sap/bw/cs/subrest?conn_type=pak&subrest=aoreport&action=get_variables&object_name={name}&type={type}` |
+| Registered web applications and their parameters | `GET /sap/bw/cs/subrest?conn_type=pak&subrest=web_application&action=get_sem_alias` / `…&action=get_alias_params&role={role}&instance={instance}&contentKey={key}` |
+
 ### Infrastructure Endpoints
 
 | Purpose | Endpoint |
@@ -443,6 +518,8 @@ system serves a lower resource version than the fallback.
 | BW Utils | `/sap/bw/modeling/utils` |
 | Bucket services | `/sap/bw/modeling/bucket` |
 | Query replication | `/sap/bw/modeling/compreplication` |
+| Linked copies of a query component | `GET /sap/bw/modeling/compreplication/repdeps/{name}?isuid=false` |
+| Check of a query component | `GET /sap/bw/modeling/comp/checkrepair/{name}` |
 
 ### Process Chain Authoring Endpoints (BW4 Cockpit API)
 

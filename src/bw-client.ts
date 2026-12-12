@@ -1,12 +1,15 @@
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import http from 'http';
 import https from 'https';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { currentClient } from './request-context.js';
+import type { SystemConfig, TlsConfig } from './environments.js';
+import tls from 'node:tls';
 // Value import, but no cycle at runtime: platform.ts takes BwClient as a type only.
 import { cachedPlatform } from './platform.js';
+import { assertBackendPath } from './request-path.js';
 
 const ECLIPSE_USER_AGENT =
   'Eclipse/4.38.0.v20251201-0920 (win32; x86_64; Java 21.0.9) ADT/3.56.0 (devedition)';
@@ -164,12 +167,36 @@ export function bwEscapeName(name: string): string {
   return name.replace(/\//g, '$').replace(/:/g, '!');
 }
 
+/** Reverse of `bwEscapeName`: turns a name read from a URI or entity reference back into its BW form. */
+export function bwUnescapeName(name: string): string {
+  return name.replace(/\$/g, '/').replace(/!/g, ':');
+}
+
 /**
  * Encode an object name as a lowercase `/sap/bw/modeling/{type}/{name}` path segment.
  * For a plain ASCII name this is byte-identical to `name.toLowerCase()`.
  */
 export function bwSeg(name: string): string {
   return bwEncodeSeg(bwEscapeName(name).toLowerCase());
+}
+
+/**
+ * Encode an object name as a path segment of the BW/4HANA cockpit APIs (`/sap/…/bw4/v1/…`): plain URL
+ * encoding, so `/NS/NAME` becomes `%2Fns%2Fname`. These APIs do not undo the `$` form of `bwSeg`.
+ * A plain name stays byte-identical to `name.toLowerCase()`.
+ */
+export function bw4Seg(name: string): string {
+  // bwEncodeSeg: same encoding, plus the refusal of "." and ".." (DIF-10).
+  return bwEncodeSeg(name.toLowerCase());
+}
+
+/**
+ * Same as `bw4Seg`, for the process chain resources (`…/bw4/v1/modeling/processchains/{name}` and the
+ * chain start). Their router does not match a single-encoded slash and takes the name URL-encoded
+ * twice, the way the cockpit sends it (`/NS/NAME` → `%252Fns%252Fname`).
+ */
+export function bw4ChainSeg(name: string): string {
+  return encodeURIComponent(bw4Seg(name));
 }
 
 /** Same as `bwSeg`, for the endpoints that address the object in upper case. */
@@ -388,6 +415,11 @@ export interface BwClientOptions {
    * different identity and no lock could ever be matched to its session.
    */
   identity?: string;
+  /**
+   * TLS of the system (environments.ts, `BW_<ENV>_CA_FILE` / `BW_<ENV>_TLS_VERIFY`). Absent — the HTTP transport's
+   * destinations — means the default: the certificate is verified against Node's CAs, NODE_EXTRA_CA_CERTS included.
+   */
+  tls?: TlsConfig;
 }
 
 /**
@@ -423,29 +455,135 @@ function tracksLock(type: string): boolean {
   return !NO_UNLOCK_TYPES.has(type.toLowerCase());
 }
 
+/*
+ * Upstream v2.1 (0515dd7) verifies the certificate unless a global BW_TLS_VERIFY=off says
+ * otherwise. Here that variable does NOTHING: verification is per environment (environments.ts,
+ * `TlsConfig`, `httpsAgentFor` below), only DEV can be left unverified with BW_DEV_TLS_VERIFY=0,
+ * and PROD is always verified (decision D3, 10/12/2026). From upstream only the readable
+ * certificate messages are kept.
+ */
+const CERTIFICATE_ERRORS: Record<string, string> = {
+  SELF_SIGNED_CERT_IN_CHAIN: 'it is signed by a certificate authority this machine does not trust',
+  UNABLE_TO_GET_ISSUER_CERT: 'it is signed by a certificate authority this machine does not trust',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'it is signed by a certificate authority this machine does not trust',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'it is signed by a certificate authority this machine does not trust',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'it is self-signed',
+  CERT_HAS_EXPIRED: 'it has expired',
+  CERT_NOT_YET_VALID: 'it is not valid yet',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'it was issued for a different host name than the one in BW_URL',
+};
+
+/**
+ * The message for a request that failed on the server certificate, or undefined for any other
+ * failure. The raw error is a bare code that says neither what was refused nor what to do.
+ */
+export function certificateFailure(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  const reason = typeof code === 'string' ? CERTIFICATE_ERRORS[code] : undefined;
+  if (!reason) return undefined;
+  return (
+    `The certificate of the BW system was refused: ${reason} (${code}). ` +
+    'If it comes from an in-house certificate authority, give a PEM file with that authority in BW_<ENV>_CA_FILE ' +
+    '(or NODE_EXTRA_CA_CERTS). Only DEV can be left unverified, with BW_DEV_TLS_VERIFY=0; PROD is always verified.'
+  );
+}
+
+/** A cookie value as it may appear in a log: enough to tell two values apart, not enough to use. */
+export function maskCookieValue(value: string): string {
+  if (value === '') return '';
+  return `<${value.length} chars, sha256 ${createHash('sha256').update(value).digest('hex').slice(0, 8)}>`;
+}
+
+/** A Set-Cookie header with its value masked; the name and the attributes stay readable. */
+export function maskSetCookie(header: string): string {
+  const end = header.indexOf(';');
+  const pair = end === -1 ? header : header.slice(0, end);
+  const rest = end === -1 ? '' : header.slice(end);
+  const eq = pair.indexOf('=');
+  if (eq <= 0) return header;
+  return `${pair.slice(0, eq)}=${maskCookieValue(pair.slice(eq + 1).trim())}${rest}`;
+}
+
 /**
  * One connection pool for every client. Without keep-alive each request opened a TCP and TLS
  * connection of its own, and on some hosts a share of new connections stalls for about 20
  * seconds before failing. The SAP session travels in the cookies, not in the connection, so
  * clients can share sockets. Idle sockets are closed after 30 s, far below the ICM's own idle
  * limit (300 s measured), so a request is never sent on a socket the server is closing.
- */
-const sharedHttpsAgent = new https.Agent({ rejectUnauthorized: false, keepAlive: true, timeout: 30_000 });
-
-/**
+ *
  * Behind the Cloud Connector proxy no connection is reused. The connectivity proxy ties a
  * connection to the authentication of its first request and refuses a later request on it that
  * carries `SAP-Connectivity-Authentication` when the first one did not — which is every logon
  * after a cookie-only request, and with several users on one server it would also mix
  * principals on one socket. The proxy runs next to the app, so a new connection costs little.
+ *
+ * TLS (fix 10/12/2026): the BW certificate is VERIFIED. Until then both agents carried
+ * `rejectUnauthorized: false`, so a forged certificate was accepted and NODE_EXTRA_CA_CERTS did
+ * not matter. Now one agent per TLS configuration (environments.ts, `TlsConfig`):
+ * - default: Node's CAs, NODE_EXTRA_CA_CERTS included (how the launcher hands over the corporate bundle);
+ * - `BW_<ENV>_CA_FILE` / `BW_CA_FILE`: those CAs plus the file. `ca` replaces Node's store instead of
+ *   extending it, so the defaults are put back explicitly — otherwise NODE_EXTRA_CA_CERTS would stop counting;
+ * - `BW_DEV_TLS_VERIFY=0`: no verification for DEV, only on explicit request, announced on stderr at startup.
+ *   PROD is always verified (decision D3, 10/12/2026): `BW_PROD_TLS_VERIFY=0` is ignored with a warning.
+ * The agent's `rejectUnauthorized` is always explicit, so an inherited NODE_TLS_REJECT_UNAUTHORIZED=0
+ * switches nothing off here.
  */
 const proxyHttpAgent = new http.Agent({ keepAlive: false });
-const proxyHttpsAgent = new https.Agent({ rejectUnauthorized: false, keepAlive: false });
+const DEFAULT_TLS: TlsConfig = { verify: true };
+const httpsAgents = new Map<string, https.Agent>();
 
-function agentsFor(proxied: boolean): { httpAgent?: http.Agent; httpsAgent: https.Agent } {
-  return proxied
-    ? { httpAgent: proxyHttpAgent, httpsAgent: proxyHttpsAgent }
-    : { httpsAgent: sharedHttpsAgent };
+/** The CAs Node trusts by default: bundled roots plus NODE_EXTRA_CA_CERTS (and the system store with --use-system-ca). */
+function defaultCaCertificates(): string[] {
+  const get = (tls as unknown as { getCACertificates?: (type?: string) => string[] }).getCACertificates;
+  if (typeof get === 'function') return get('default');
+  // Node < 22.15: rebuild the same list by hand.
+  const out = [...tls.rootCertificates];
+  const extra = process.env.NODE_EXTRA_CA_CERTS;
+  if (extra) {
+    try {
+      out.push(fs.readFileSync(extra, 'utf-8'));
+    } catch {
+      // Node itself warns at startup about an unreadable NODE_EXTRA_CA_CERTS.
+    }
+  }
+  return out;
+}
+
+/**
+ * The https agent of one TLS configuration, built once and cached. A CA file that cannot be read
+ * is an error naming the variable, never the path: the request is not sent unverified instead.
+ */
+export function httpsAgentFor(tlsConfig: TlsConfig = DEFAULT_TLS, proxied = false): https.Agent {
+  const key = `${proxied ? 'proxy' : 'shared'}|${tlsConfig.verify ? 'verify' : 'no-verify'}|${tlsConfig.caFile?.path ?? ''}`;
+  const cached = httpsAgents.get(key);
+  if (cached) return cached;
+  const options: https.AgentOptions = proxied
+    ? { keepAlive: false, rejectUnauthorized: tlsConfig.verify }
+    : { keepAlive: true, timeout: 30_000, rejectUnauthorized: tlsConfig.verify };
+  if (tlsConfig.caFile) {
+    const { path: caPath, variable } = tlsConfig.caFile;
+    let pem: string;
+    try {
+      pem = fs.readFileSync(caPath, 'utf-8');
+    } catch (err) {
+      throw new Error(
+        `Failed to read the CA file named by ${variable} (${(err as NodeJS.ErrnoException).code ?? 'error'}). Nothing was sent to BW.`,
+      );
+    }
+    if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
+      throw new Error(`The CA file named by ${variable} contains no PEM certificate. Nothing was sent to BW.`);
+    }
+    options.ca = [...defaultCaCertificates(), pem];
+  }
+  const agent = new https.Agent(options);
+  httpsAgents.set(key, agent);
+  return agent;
+}
+
+function agentsFor(opts: BwClientOptions): { httpAgent?: http.Agent; httpsAgent: https.Agent } {
+  return opts.proxy
+    ? { httpAgent: proxyHttpAgent, httpsAgent: httpsAgentFor(opts.tls, true) }
+    : { httpsAgent: httpsAgentFor(opts.tls) };
 }
 
 function holdsLock(client: BwClient): boolean {
@@ -588,8 +726,16 @@ export class BwClient {
         }),
         ...(opts.language ? { 'sap-language': opts.language } : {}),
       },
-      ...agentsFor(!!opts.proxy),
+      ...agentsFor(opts),
       validateStatus: () => true,
+    });
+    this.http.interceptors.response.use(undefined, (error: unknown) => {
+      const refused = certificateFailure(error);
+      return Promise.reject(refused ? new Error(refused, { cause: error }) : error);
+    });
+    this.http.interceptors.request.use((config) => {
+      assertBackendPath(config.url, config.baseURL);
+      return config;
     });
     delete this.http.defaults.headers.post['Content-Type'];
     delete (this.http.defaults.headers as any).common['Content-Type'];
@@ -626,9 +772,21 @@ export class BwClient {
    * Cloning rather than rebuilding from the environment is what lets those call sites
    * work unchanged under principal propagation, where there is no ambient credential
    * to rebuild from.
+   *
+   * `language` (ISO code) replaces the logon language for the new session only.
    */
-  freshSession(): BwClient {
-    return new BwClient(this.opts);
+  freshSession(language?: string): BwClient {
+    return new BwClient(language ? { ...this.opts, language } : this.opts);
+  }
+
+  /** The URL of the system this client talks to (no credentials in it). */
+  get systemUrl(): string {
+    return this.opts.url;
+  }
+
+  /** The Basic Auth user of this client, or undefined with cookies or principal propagation. */
+  get basicUser(): string | undefined {
+    return this.opts.auth.kind === 'basic' ? this.opts.auth.user : undefined;
   }
 
   /**
@@ -739,8 +897,18 @@ export class BwClient {
   // ── Session info (debug) ──────────────────────────────────────────────────
 
   /** Returns a snapshot of the current session cookies — for debug assertions only. */
+  /** The address this client sends its requests to. */
+  public get baseUrl(): string {
+    return this.opts.url;
+  }
+
   public sessionInfo(): Record<string, string> {
     return Object.fromEntries(this.cookies.entries());
+  }
+
+  /** The cookie jar for a diagnostic log: names in full, values masked. */
+  public maskedSessionInfo(): Record<string, string> {
+    return Object.fromEntries([...this.cookies.entries()].map(([k, v]) => [k, maskCookieValue(v)]));
   }
 
   // ── Cookie management ──────────────────────────────────────────────────────
@@ -757,7 +925,7 @@ export class BwClient {
     const setCookies = response.headers['set-cookie'];
     if (!setCookies) return;
     if (this.sessionDebug) {
-      console.error(`[bw-session] Set-Cookie received: ${JSON.stringify(setCookies)}`);
+      console.error(`[bw-session] Set-Cookie received: ${JSON.stringify(setCookies.map(maskSetCookie))}`);
     }
     for (const c of setCookies) {
       const attrs = c.split(';');
@@ -778,7 +946,7 @@ export class BwClient {
       this.cookies.set(name, value);
     }
     if (this.sessionDebug) {
-      console.error(`[bw-session] cookie jar now: ${JSON.stringify(Object.fromEntries(this.cookies.entries()))}`);
+      console.error(`[bw-session] cookie jar now: ${JSON.stringify(this.maskedSessionInfo())}`);
     }
   }
 
@@ -854,9 +1022,9 @@ export class BwClient {
   private csrfFailureHint(): string {
     switch (this.opts.auth.kind) {
       case 'basic':
-        return 'Check BW_URL, BW_USER, BW_PASSWORD, BW_CLIENT.';
+        return 'Check URL, user, password and client of this environment (BW_<ENV>_URL, _USER, _PASSWORD, _CLIENT; or BW_URL, BW_USER, BW_PASSWORD, BW_CLIENT taken as prod).';
       case 'cookies':
-        return 'Cookie mode in use — refresh cookies in BW_COOKIE_FILE and restart the MCP server.';
+        return 'Cookie mode in use — export fresh cookies to the file named by BW_<ENV>_COOKIE_FILE (or BW_COOKIE_FILE); it is read again on the next call.';
       case 'pp':
         return 'Principal propagation in use — no cookie or password is involved. ' +
           'A 401 here is the trust chain: check that the destination still resolves, that ' +
@@ -904,6 +1072,15 @@ export class BwClient {
   /** The logon language as configured (ISO, e.g. "DE"), if one was set. */
   public get language(): string | undefined {
     return this.opts.language;
+  }
+
+  /**
+   * The logon client as configured, where it is sent with requests at all (not in cookie mode:
+   * the browser session already belongs to a client). `rawPost` sends no `sap-client` header, so
+   * a call to a custom ICF service (zservice, BPF) names the client in its query string with this value.
+   */
+  public get sapClient(): string | undefined {
+    return this.opts.auth.kind === 'cookies' ? undefined : this.opts.client;
   }
 
   public clearCsrfToken(): void {
@@ -1383,7 +1560,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      ...agentsFor(!!this.opts.proxy),
+      ...agentsFor(this.opts),
       validateStatus: () => true,
       // Wipe every axios default-header bucket so nothing leaks through
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
@@ -1462,7 +1639,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      ...agentsFor(!!this.opts.proxy),
+      ...agentsFor(this.opts),
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
@@ -1499,7 +1676,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      ...agentsFor(!!this.opts.proxy),
+      ...agentsFor(this.opts),
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
@@ -1760,37 +1937,42 @@ export class BwClient {
  * the ~30 existing call sites want — they call this to escape BW's per-session model
  * buffer, not to pick up credentials.
  *
- * Under stdio there is no request context and this reads the environment, unchanged.
+ * Under stdio every tool call runs with the client of the environment it named (dev or
+ * prod, `runInEnvironment` in request-context.ts), so the same call sites reach that system.
+ * Outside a call there is no client: nothing here reads BW_URL any more, because a client
+ * built from the process environment would bypass the per-environment gate.
  *
  * Keeping the signature means no tool file had to be touched for principal propagation.
+ *
+ * `language` (ISO code) replaces the configured logon language for this one session.
  */
-export function createClientFromEnv(): BwClient {
+export function createClientFromEnv(language?: string): BwClient {
   const active = currentClient();
-  if (active) return active.freshSession();
-  return clientFromEnvironment();
+  if (active) return active.freshSession(language);
+  throw new Error('No BW environment selected: a BW client exists only inside a tool call.');
 }
 
-function clientFromEnvironment(): BwClient {
-  const url = process.env.BW_URL;
-  const client = process.env.BW_CLIENT ?? '001';
-  const language = process.env.BW_LANGUAGE;
-  const cookieFile = process.env.BW_COOKIE_FILE;
-
-  if (!url) {
-    throw new Error('Required environment variable missing: BW_URL');
-  }
+/**
+ * The client of one environment, from its configuration (environments.ts): Basic Auth, or a
+ * cookie file exported from an authenticated browser session (BW Bridge, SAML/OAuth-fronted
+ * systems). The file is read on every call, as before; its path is never put in a message,
+ * only the variable that names it.
+ */
+export function clientFromSystem(system: SystemConfig, language: string | undefined = process.env.BW_LANGUAGE): BwClient {
+  const { url, client } = system;
 
   // Cookie mode: BW Bridge or other SAML/OAuth-fronted BW systems where Basic Auth
   // is not available. Cookies are exported from an authenticated browser session.
   // File format (vsp-compatible): Netscape (7 tab-separated fields) or simple
   // "name=value" lines. Lines starting with # are comments.
-  if (cookieFile) {
+  if (system.auth.kind === 'cookie-file') {
+    const variable = system.auth.variable;
     let raw: string;
     try {
-      raw = fs.readFileSync(cookieFile, 'utf-8');
+      raw = fs.readFileSync(system.auth.path, 'utf-8');
     } catch (err) {
       throw new Error(
-        `Failed to read BW_COOKIE_FILE at ${cookieFile}: ${(err as Error).message}`
+        `Failed to read the cookie file named by ${variable} (${(err as NodeJS.ErrnoException).code ?? 'error'}).`
       );
     }
     const cookies: Record<string, string> = {};
@@ -1809,21 +1991,15 @@ function clientFromEnvironment(): BwClient {
     }
     if (Object.keys(cookies).length === 0) {
       throw new Error(
-        `BW_COOKIE_FILE at ${cookieFile} contains no parseable cookies (expected Netscape or name=value format).`
+        `The cookie file named by ${variable} contains no parseable cookies (expected Netscape or name=value format).`
       );
     }
-    return new BwClient({ url, client, language, auth: { kind: 'cookies', cookies } });
+    return new BwClient({ url, client, language, auth: { kind: 'cookies', cookies }, tls: system.tls });
   }
 
   // Basic Auth mode: classic on-premise BW/4HANA — unchanged from previous behavior.
-  const user = process.env.BW_USER;
-  const password = process.env.BW_PASSWORD;
-  if (!user || !password) {
-    throw new Error(
-      'Required environment variables missing: BW_URL, BW_USER, BW_PASSWORD'
-    );
-  }
-  return new BwClient({ url, client, language, auth: { kind: 'basic', user, password } });
+  const { user, password } = system.auth;
+  return new BwClient({ url, client, language, auth: { kind: 'basic', user, password }, tls: system.tls });
 }
 
 /**
@@ -1842,7 +2018,7 @@ function clientFromEnvironment(): BwClient {
  * Decode the XML entities the modeling API returns in labels and titles. `&amp;` goes
  * last, so a literally escaped entity in the text survives instead of being decoded twice.
  */
-let masterSystemCache: string | null = null;
+const masterSystemCache = new Map<string, string>();
 
 /**
  * The `adtcore:masterSystem` value to send when creating an object.
@@ -1850,22 +2026,24 @@ let masterSystemCache: string | null = null;
  * Taken from the system's own logical system name rather than derived from the URL host:
  * behind a destination or a proxy the host says nothing about the system, and with
  * BW_URL unset the old derivation produced "LOCALHOST", which the backend rejects. Cached
- * for the process — it cannot change while the server points at one system. Falls back to
+ * per system URL — one server reaches two systems (dev, prod). Falls back to
  * the host derivation if the read fails, so a broken systeminfo cannot block a create.
  */
 export async function resolveMasterSystem(client: BwClient): Promise<string> {
-  if (masterSystemCache) return masterSystemCache;
+  const known = masterSystemCache.get(client.systemUrl);
+  if (known) return known;
   try {
     const { body } = await client.get('/sap/bw/modeling/repo/is/systeminfo', 'application/xml');
     const logsys = body.match(/name="system\.logsys"\s+value="([^"]*)"/)?.[1];
     if (logsys && /^[A-Z0-9]{3}/.test(logsys)) {
-      masterSystemCache = logsys.slice(0, 3);
-      return masterSystemCache;
+      const value = logsys.slice(0, 3);
+      masterSystemCache.set(client.systemUrl, value);
+      return value;
     }
   } catch {
     // Fall through to the host derivation below.
   }
-  return new URL(process.env.BW_URL ?? 'http://localhost').hostname.split('.')[0].toUpperCase();
+  return new URL(client.systemUrl || 'http://localhost').hostname.split('.')[0].toUpperCase();
 }
 
 /**

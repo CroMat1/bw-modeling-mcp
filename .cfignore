@@ -9,3 +9,4 @@ tsconfig.json
 *.md
 poc/
 playbooks/
+!skills/**/*.md

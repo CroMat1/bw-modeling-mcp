@@ -80,11 +80,13 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       read('trcs', 'bw_get_infosource', 'name'),
       read('trfn', 'bw_get_transformation', 'transformation_name'),
       read('dtpa', 'bw_get_dtp', 'dtp_name'),
+      read('dtp_sim_fields', 'bw_get_dtp_simulation_fields', 'dtp_name'),
       read('query', 'bw_get_query', 'query_name'),
       read('hcpr', 'bw_get_composite_provider', 'composite_provider_name'),
       read('ckf', 'bw_get_ckf', 'component_name'),
       read('rkf', 'bw_get_rkf', 'component_name'),
       read('structure', 'bw_get_structure', 'component_name'),
+      read('key_figure_folders', 'bw_get_key_figure_folders', 'provider_name'),
       read('variable', 'bw_get_variable', 'variable_name'),
       read('rsds', 'bw_get_datasource', 'datasource_name'),
       read('lsys', 'bw_get_source_system', 'source_system'),
@@ -101,12 +103,15 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       read('push_schema', 'bw_get_push_schema', 'adso_name'),
       read('afo_workbook', 'bw_get_afo_workbook', 'name'),
       read('query_roles', 'bw_get_query_roles', 'query_name'),
+      read('query_check', 'bw_check_query_component', 'component_name'),
+      read('bpf_template', 'bw_get_bpf_template', 'template_id'),
+      read('bpf_instance', 'bw_get_bpf_instance', 'instance_id'),
     ],
   },
   {
     name: 'bw_find',
     discriminator: 'operation',
-    purpose: 'Find BW objects and their relations: search by name, cross references, folder contents, data flows, source systems and DataSources, roles and their queries, metadata tables, system profile.',
+    purpose: 'Find BW objects and their relations: search by name, cross references, folder contents, data flows, source systems and DataSources, roles and their queries, metadata tables, system profile, Business Process Flow templates and what their actions can open.',
     members: [
       op('search', 'bw_search'),
       op('xref', 'bw_xref'),
@@ -121,12 +126,16 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       op('role_queries', 'bw_get_role_queries'),
       op('metadata_tables', 'bw_read_metadata_tables'),
       op('system_profile', 'bw_system_profile'),
+      op('bpf_templates', 'bw_list_bpf_templates'),
+      op('bpf_template_versions', 'bw_list_bpf_template_versions'),
+      op('bpf_report_variables', 'bw_get_bpf_report_variables'),
+      op('bpf_web_applications', 'bw_list_bpf_web_applications'),
     ],
   },
   {
     name: 'bw_monitor',
     discriminator: 'operation',
-    purpose: 'Monitor loads and runs: requests, process chain runs and their steps, remodeling requests, query statistics.',
+    purpose: 'Monitor loads and runs: requests, process chain runs and their steps, remodeling requests, query statistics, Business Process Flow instances and to-dos.',
     members: [
       op('requests', 'bw_list_requests'),
       op('request', 'bw_get_request'),
@@ -136,13 +145,17 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       op('remodeling_requests', 'bw_list_remodeling_requests'),
       op('remodeling_request', 'bw_get_remodeling_request'),
       op('query_statistics', 'bw_query_statistics'),
+      op('bpf_monitor', 'bw_get_bpf_monitor'),
+      op('bpf_instances', 'bw_list_bpf_instances'),
+      op('bpf_todo', 'bw_list_bpf_todo'),
+      op('bpf_reopen_activities', 'bw_list_bpf_reopen_activities'),
     ],
   },
   {
     name: 'bw_query_data',
     discriminator: 'operation',
-    purpose: 'Run a query or read a provider and return its data.',
-    members: [op('run', 'bw_query_data')],
+    purpose: 'Run a query or read a provider and return its data: run through the BICS reporting endpoint, flat with variables, layout and filters by technical name.',
+    members: [op('run', 'bw_query_data'), op('flat', 'bw_query_flat')],
   },
   {
     name: 'bw_data',
@@ -159,12 +172,13 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
   {
     name: 'bw_activate',
     discriminator: 'operation',
-    purpose: 'Activate an object with the lock handle a write returned, check it without activating, release a lock, or activate a process chain.',
+    purpose: 'Activate an object with the lock handle a write returned, check it without activating, release a lock, activate a process chain, or generate a query again.',
     members: [
       op('activate', 'bw_activate'),
       op('check', 'bw_check'),
       op('unlock', 'bw_unlock'),
       op('activate_process_chain', 'bw_activate_process_chain'),
+      op('generate_query', 'bw_generate_query'),
     ],
   },
   {
@@ -232,6 +246,8 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       op('set_routine_fields', 'bw_set_transformation_routine_fields'),
       op('delete_routine', 'bw_delete_transformation_routine'),
       op('set_runtime', 'bw_set_transformation_runtime'),
+      op('update_settings', 'bw_update_transformation_settings'),
+      op('rule_group', 'bw_update_transformation_rule_group'),
     ],
   },
   {
@@ -263,7 +279,7 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
   {
     name: 'bw_write_query',
     discriminator: 'operation',
-    purpose: 'Create or change a query and its reusable components: layout, filter, key figures, characteristics, cells, exceptions, settings, restricted and calculated key figures, structures, variables, role assignments.',
+    purpose: 'Create or change a query and its reusable components: layout, filter, key figures, characteristics, cells, exceptions, conditions, settings, restricted and calculated key figures, structures, variables, role assignments.',
     members: [
       op('create', 'bw_create_query'),
       op('update_layout', 'bw_update_query_layout'),
@@ -272,15 +288,18 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       op('update_characteristic', 'bw_update_query_characteristic'),
       op('update_cells', 'bw_update_query_cells'),
       op('update_exceptions', 'bw_update_query_exceptions'),
+      op('update_conditions', 'bw_update_query_conditions'),
       op('update_settings', 'bw_update_query_settings'),
       op('create_rkf', 'bw_create_rkf'),
       op('update_rkf', 'bw_update_rkf'),
       op('create_ckf', 'bw_create_ckf'),
       op('update_ckf', 'bw_update_ckf'),
+      op('update_key_figure_folders', 'bw_update_key_figure_folders'),
       op('create_structure', 'bw_create_structure'),
       op('update_structure', 'bw_update_structure'),
       op('create_variable', 'bw_create_variable'),
       op('update_variable', 'bw_update_variable'),
+      op('copy_component', 'bw_copy_query_component'),
       op('set_roles', 'bw_set_query_roles'),
     ],
   },
@@ -310,12 +329,59 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
       op('append_dtp', 'bw_append_process_chain_dtp'),
       op('swap_dtp', 'bw_swap_process_chain_dtp'),
       op('add_program', 'bw_add_process_chain_program'),
+      op('add_decision', 'bw_add_process_chain_decision'),
       op('add_plswitch', 'bw_add_process_chain_plswitch'),
       op('add_edge', 'bw_add_process_chain_edge'),
       op('remove_edge', 'bw_remove_process_chain_edge'),
       op('remove_step', 'bw_remove_process_chain_step'),
       op('add_error_links', 'bw_add_process_chain_error_links'),
       op('create_decision_variant', 'bw_create_decision_variant'),
+    ],
+  },
+  {
+    name: 'bw_write_bpf',
+    discriminator: 'operation',
+    purpose: 'Create or change a BPC Business Process Flow template: header, versions, activities, the actions in the workspace of an activity, activation, transport.',
+    members: [
+      op('create_template', 'bw_create_bpf_template'),
+      op('copy_template', 'bw_copy_bpf_template'),
+      op('new_version', 'bw_new_bpf_template_version'),
+      op('edit', 'bw_edit_bpf_template'),
+      op('update_template', 'bw_update_bpf_template'),
+      op('validate', 'bw_validate_bpf_template'),
+      op('activate', 'bw_activate_bpf_template'),
+      op('unlock', 'bw_unlock_bpf_template'),
+      op('delete_draft', 'bw_delete_bpf_template_draft'),
+      op('add_to_transport', 'bw_add_bpf_template_to_transport'),
+      op('add_activity', 'bw_add_bpf_activity'),
+      op('update_activity', 'bw_update_bpf_activity'),
+      op('remove_activity', 'bw_remove_bpf_activity'),
+      op('move_activity', 'bw_move_bpf_activity'),
+      op('add_action', 'bw_add_bpf_action'),
+      op('update_action', 'bw_update_bpf_action'),
+      op('remove_action', 'bw_remove_bpf_action'),
+      op('move_action', 'bw_move_bpf_action'),
+    ],
+  },
+  {
+    name: 'bw_run_bpf',
+    discriminator: 'operation',
+    purpose: 'Run BPC Business Process Flows: create, start, suspend, resume, reset, finalize, archive and delete process instances, change their owner, and complete, reopen, approve or reject activities.',
+    members: [
+      op('create_instance', 'bw_create_bpf_instance'),
+      op('start_instance', 'bw_start_bpf_instance'),
+      op('suspend_instance', 'bw_suspend_bpf_instance'),
+      op('resume_instance', 'bw_resume_bpf_instance'),
+      op('reset_instance', 'bw_reset_bpf_instance'),
+      op('finalize_instance', 'bw_finalize_bpf_instance'),
+      op('archive_instance', 'bw_archive_bpf_instance'),
+      op('delete_instance', 'bw_delete_bpf_instance'),
+      op('change_instance_owner', 'bw_change_bpf_instance_owner'),
+      op('set_activity_performers', 'bw_set_bpf_activity_performers'),
+      op('complete_activity', 'bw_complete_bpf_activity'),
+      op('reopen_activity', 'bw_reopen_bpf_activity'),
+      op('approve_activity', 'bw_approve_bpf_activity'),
+      op('reject_activity', 'bw_reject_bpf_activity'),
     ],
   },
   {
@@ -334,6 +400,17 @@ export const FOCUSED_TOOLS: FocusedToolSpec[] = [
 
 export const DESCRIBE_TOOL = 'bw_describe';
 
+/**
+ * Full tools the focused surface offers as tools of their own, under their full name and with
+ * their full schema, instead of as an operation of a focused tool. Client permissions (Claude
+ * Code's allow/ask/deny) go by tool name, not by operation: a tool is here when it must be
+ * allowed while the focused tool that would contain it asks.
+ *
+ * `bw_simulate_dtp`: allowed, while `bw_run` and `bw_data` ask (decision of the user, 17/11/2026).
+ * Such a tool is not a member of any focused tool, so a call by name reaches it directly.
+ */
+export const STANDALONE_TOOLS: readonly string[] = ['bw_simulate_dtp'];
+
 /** Parameters whose schema is longer than this keep only their type and first sentence. */
 const DETAIL_LIMIT = 400;
 
@@ -347,12 +424,15 @@ export function memberOf(tool: string, value: string): Member | undefined {
 
 /** Every full tool name the table covers — the parity check against the full surface. */
 export function coveredTools(): string[] {
-  return FOCUSED_TOOLS.flatMap((t) => t.members.map((m) => m.tool));
+  return [...FOCUSED_TOOLS.flatMap((t) => t.members.map((m) => m.tool)), ...STANDALONE_TOOLS];
 }
+
+// The period of "e.g." and "i.e." is followed by a space without ending a sentence.
+const SENTENCE_END = '(?<!\\b(?:e\\.g|i\\.e))[.!?](?=\\s|$)';
 
 function firstSentence(text: string, max = 160): string {
   const cut = text.replace(/\s+/g, ' ').trim();
-  const end = cut.search(/[.!?](\s|$)/);
+  const end = cut.search(new RegExp(SENTENCE_END));
   const sentence = end > 0 ? cut.slice(0, end + 1) : cut;
   return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
 }
@@ -362,7 +442,7 @@ function leadingSentences(text: string, max: number): string {
   const cut = text.replace(/\s+/g, ' ').trim();
   if (cut.length <= max) return cut;
   let out = '';
-  for (const m of cut.matchAll(/[^.!?]+[.!?](?=\s|$)/g)) {
+  for (const m of cut.matchAll(new RegExp(`.+?${SENTENCE_END}`, 'g'))) {
     if (out.length + m[0].length > max) break;
     out += m[0];
   }
@@ -482,6 +562,11 @@ export function buildFocusedTools(offered: ToolDefinition[]): ToolDefinition[] {
     });
   }
 
+  for (const name of STANDALONE_TOOLS) {
+    const def = byName.get(name);
+    if (def) tools.push(def);
+  }
+
   tools.push({
     name: DESCRIBE_TOOL,
     description:
@@ -571,6 +656,12 @@ function describe(args: Record<string, unknown>, offered: ToolDefinition[]): str
       if (members.length === 0) continue;
       lines.push(`${t.name} (${t.discriminator}) — ${t.purpose}`);
       for (const m of members) lines.push(`  ${m.value}: ${firstSentence((byName.get(m.tool) as ToolDefinition).description)}`);
+      lines.push('');
+    }
+    const standalone = STANDALONE_TOOLS.filter((n) => byName.has(n));
+    if (standalone.length > 0) {
+      lines.push('Tools of their own (full name and full schema, no operation):');
+      for (const n of standalone) lines.push(`  ${n}: ${firstSentence((byName.get(n) as ToolDefinition).description)}`);
       lines.push('');
     }
     lines.push(`${DESCRIBE_TOOL}(tool, type|operation) returns the complete parameter definition of one operation.`);

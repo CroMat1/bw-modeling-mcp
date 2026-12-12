@@ -6,8 +6,9 @@ const resolved = new WeakMap<BwClient, Promise<string>>();
 /**
  * The user the backend sees for this client, for the `responsible` of a new object.
  *
- * BW_USER only exists with basic authentication. Behind a BTP destination — principal
- * propagation or a technical user — it is unset, and a create that writes an empty
+ * The configured user (BW_<ENV>_USER, taken from the client of the call's environment) only
+ * exists with basic authentication. Behind a BTP destination — principal propagation or a
+ * technical user — there is none, and a create that writes an empty
  * `adtcore:responsible` is refused for some object types (a transformation answers
  * "model deserialization failed"), while others accept it. So the name is asked from the
  * system: the ADT system information carries it on BW/4HANA, and `sy-uname` through ADT
@@ -15,7 +16,8 @@ const resolved = new WeakMap<BwClient, Promise<string>>();
  * per client, because under principal propagation every user has a client of their own.
  */
 export function resolveLogonUser(client: BwClient): Promise<string> {
-  const configured = process.env.BW_USER?.trim();
+  // From the client, not from process.env: one server reaches two systems, each with its user.
+  const configured = client.basicUser?.trim();
   if (configured) return Promise.resolve(configured.toUpperCase());
   let pending = resolved.get(client);
   if (!pending) {

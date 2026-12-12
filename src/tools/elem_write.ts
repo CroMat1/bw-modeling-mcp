@@ -8,6 +8,7 @@ import {
   variableAccept,
   QUERY_ACCEPT_LIST,
   queryWriteMediaType,
+  queryAccept,
 } from './query.js';
 import {
   escapeXml,
@@ -21,14 +22,43 @@ import {
   stripCheckMarkers,
   walkMembers,
   bindTextVariables,
+  readForSave,
+  emptyTextNote,
   assertFormulaVariable,
+  applyStructureSettings,
+  asChildMember,
+  buildFormulaMember,
+  buildSelectionMember,
+  collectFormulaVariables,
+  copyMemberElement,
+  embedVariableDefinitions,
+  findSubComponentIdByTechnicalName,
+  hasSubComponentId,
+  findStructure,
+  remapIds,
+  replaceStructure,
+  resolveStructure,
+  withQueryDocument,
+  renderFormulaNode,
+  resolveRestrictionVariables,
+  resolveRestrictionNodes,
+  resolveVariable,
+  setMemberChildElement,
+  NO_RESTRICTION_VARIABLES,
+  type FormulaOperandHook,
+  type ResolvedVariable,
+  type RestrictionVariables,
+  type StructureSettings,
   type ExceptionAggregation,
   type FormulaNode,
   type MemberProperties,
   type KeyFigureRestriction,
 } from './query_update.js';
 import type { RkfRestriction, RkfRestrictionValue, RkfOperator } from './rkf_create.js';
-import { checkUnitCurrency, defaultSelectionXml, formulaDefaultLiteral } from './variable.js';
+import { resolveKeyFigureFolder } from './component_folders.js';
+import { conversionVariableIds, dropUnusedConversionVariables, prepareConversions, type PreparedConversions } from './query_conversion.js';
+import { checkUnitCurrency, defaultSelectionXml, formulaDefaultLiteral, checkDefaultValues, characteristicDefaultXml, parseDefaultValues, defaultValuesReadBack, prepareHierarchyDefault, hierarchyDefaultXml, type VariableDefaultValue, type VariableDefaultNode, type PreparedHierarchyDefault } from './variable.js';
+import { linkedComponentsNote } from './query_check.js';
 
 /**
  * Write paths for the reusable query components CKF, RKF and Structure (all TLOGO
@@ -123,10 +153,11 @@ function acceptFor(resource: ElemResource): string {
  *
  * Save cycle, identical in shape to withQueryDocument: GET (+ timestamp header) →
  * lock → PUT the mutated document with lockHandle and timestamp → forceCacheUpdate
- * GET → unlock. The PUT runs on a fresh session because the session that issued the
- * GET serves the document from a pinned model buffer.
+ * GET → unlock. The GET runs on a fresh session and, where the texts require it, in the
+ * component's master language (readForSave); the PUT runs on a fresh session in the same
+ * language.
  */
-async function withElementDocument(
+export async function withElementDocument(
   client: BwClient,
   resource: ElemResource,
   componentName: string,
@@ -137,17 +168,14 @@ async function withElementDocument(
   const path = `/sap/bw/modeling/${resource}/${bwSeg(nameLower)}/a`;
   const accept = acceptFor(resource);
 
-  const getResult = await client.get(path, accept);
-  const timestamp = header(getResult.headers, 'timestamp');
-  if (!timestamp) {
-    throw new Error(`No timestamp header on GET ${path} — cannot do optimistic locking.`);
-  }
+  const read = await readForSave(path, accept, componentName);
+  const timestamp = read.timestamp;
 
   // A save of an unchanged document is not free: it records the whole component,
   // with every element it contains, in the transport request.
-  const current = stripCheckMarkers(getResult.body);
+  const current = stripCheckMarkers(read.body);
   const changed = mutate(current);
-  const mutated = resource === 'variable' ? changed : await bindTextVariables(createClientFromEnv(), changed);
+  const mutated = resource === 'variable' ? changed : await bindTextVariables(createClientFromEnv(read.saveLanguage), changed);
   if (mutated === current) return { messages: [], document: mutated, unchanged: true };
 
   const lockResponse = await client.rawPost(`${path}?action=lock`, '', {
@@ -162,7 +190,7 @@ async function withElementDocument(
   }
 
   try {
-    const client2 = createClientFromEnv();
+    const client2 = createClientFromEnv(read.saveLanguage);
     const corrNrPrefix = corrNr ? `corrNr=${corrNr}&` : '';
     const putResponse = await client2.rawPut(`${path}?${corrNrPrefix}lockHandle=${lockHandle}`, mutated, {
       timestamp,
@@ -172,6 +200,9 @@ async function withElementDocument(
       'x-csrf-token': await client2.getCsrfToken(),
     });
     const messages = parseCheckResult(putResponse.body, `${resource.toUpperCase()} update`);
+    if (read.note) messages.push(read.note);
+    messages.push(...emptyTextNote(mutated, read.language));
+    messages.push(...(await linkedComponentsNote(client, componentName)));
     await client.get(`${path}?forceCacheUpdate=true`, accept);
     return { messages, document: mutated };
   } finally {
@@ -254,7 +285,7 @@ async function fetchSubComponentBlock(client: BwClient, technicalName: string): 
 
 /** Insert a sub-component block ahead of the main component, unless it is already there. */
 function ensureSubComponent(doc: string, uid: string, xml: string): string {
-  if (new RegExp(`<Qry:subComponents\b[^>]*\bid="${uid}"`).test(doc)) return doc;
+  if (hasSubComponentId(doc, uid)) return doc;
   return doc.replace('<Qry:mainComponent', `${xml}<Qry:mainComponent`);
 }
 
@@ -298,7 +329,7 @@ async function resolveFormulaTree(
     if (!uid) {
       const { body } = await client.get(`/sap/bw/modeling/variable/${bwSeg(key.toLowerCase())}/a`, variableAccept());
       const openTag = body.match(/<Qry:mainComponent\b[^>]*>/)?.[0] ?? '';
-      assertFormulaVariable(key, openTag.match(/\binfoObject="([^"]+)"/)?.[1]);
+      assertFormulaVariable(key, openTag.match(/\binfoObject="([^"]+)"/)?.[1], body);
       uid = openTag.match(/\bid="([^"]+)"/)?.[1];
       if (!uid) throw new Error(`Variable '${key}' has no id.`);
       uidCache.set(cacheKey, uid);
@@ -411,6 +442,10 @@ export interface CreateCkfArgs {
   formula: FormulaNode;
   decimals?: number;
   exception_aggregation?: ExceptionAggregation | false | null;
+  /** Display and planning properties of the key figure. */
+  properties?: MemberProperties;
+  /** Folder the key figure is filed under. */
+  folder?: string;
   info_area?: string;
   package?: string;
   transport_request?: string;
@@ -451,6 +486,10 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
   const formulaXml = await renderComponentFormula(client, args.formula, 'Qry:formulaToken', uidCache);
   const exceptionAggregation = normalizeExceptionAggregation(args.exception_aggregation);
   const excAggXml = excAggEl(exceptionAggregation);
+  const preparedSettings = await prepareMeasureSettings(client, 'ckf', async () => provider, {
+    properties: args.properties,
+    folder: args.folder,
+  });
 
   // Step 1: compexist — name check + server-generated ELEMUID.
   const existResult = await client.rawGet(
@@ -588,7 +627,7 @@ export async function bwCreateCkf(client: BwClient, args: CreateCkfArgs): Promis
           next = next.replace(/(<adtCore:packageRef\b[^>]*\/>)/, `$1${infoAreaEl}`);
         }
       }
-      return next;
+      return applyMeasureSettings(next, preparedSettings, []);
     },
     transport
   );
@@ -643,6 +682,10 @@ export interface UpdateCkfArgs {
   decimals?: number;
   /** Set the exception aggregation, or false / null to return to standard aggregation. */
   exception_aggregation?: ExceptionAggregation | false | null;
+  /** Display and planning properties of the key figure. */
+  properties?: MemberProperties;
+  /** Folder the key figure is filed under; an empty string takes it out of its folder. */
+  folder?: string;
   transport_request?: string;
 }
 
@@ -776,9 +819,13 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
     !args.operations?.length &&
     args.description === undefined &&
     args.decimals === undefined &&
-    args.exception_aggregation === undefined
+    args.exception_aggregation === undefined &&
+    args.properties === undefined &&
+    args.folder === undefined
   ) {
-    throw new Error('Nothing to do: pass formula, operations, description, decimals, and/or exception_aggregation.');
+    throw new Error(
+      'Nothing to do: pass formula, operations, description, decimals, exception_aggregation, properties and/or folder.'
+    );
   }
   if (args.decimals !== undefined && (args.decimals < 0 || args.decimals > 9)) {
     throw new Error('decimals must be between 0 and 9.');
@@ -812,12 +859,20 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
     }
   }
 
-  const applied: string[] = [];
-  const { messages, document } = await withElementDocument(
+  const preparedSettings = await prepareMeasureSettings(
     client,
     'ckf',
-    nameUpper,
-    (doc) => {
+    async () => {
+      const { body } = await client.get(`/sap/bw/modeling/ckf/${bwSeg(nameUpper.toLowerCase())}/a`, ckfAccept());
+      const provider = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
+      if (!provider) throw new Error(`Could not determine the InfoProvider of CKF '${nameUpper}'.`);
+      return provider;
+    },
+    { properties: args.properties, folder: args.folder }
+  );
+
+  const applied: string[] = [];
+  const editFormula = (doc: string): string => {
       let next = doc;
 
       if (args.description !== undefined) {
@@ -926,6 +981,14 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
       }
 
       return next;
+    };
+  const { messages, document } = await withElementDocument(
+    client,
+    'ckf',
+    nameUpper,
+    (doc) => {
+      applied.length = 0;
+      return applyMeasureSettings(editFormula(doc), preparedSettings, applied);
     },
     args.transport_request?.toUpperCase()
   );
@@ -949,14 +1012,331 @@ export async function bwUpdateCkf(client: BwClient, args: UpdateCkfArgs): Promis
   );
 }
 
+// ── Settings shared by reusable restricted and calculated key figures ───────
+
+export interface MeasureSettings {
+  /** Display and planning properties of the key figure, as on a structure member. */
+  properties?: MemberProperties;
+  /** Folder the key figure is filed under; an empty string takes it out of its folder. */
+  folder?: string;
+}
+
+export interface PreparedMeasureSettings {
+  settings: MeasureSettings;
+  conversions: PreparedConversions;
+}
+
+const MEASURE_PROPERTIES_REFUSED: Record<string, string> = {
+  description: 'pass description on the tool itself',
+  disaggregation_reference: 'a reusable key figure has no other member to refer to',
+  formula_collision: 'it takes effect between the two structures of a query and is set on the member there',
+  disaggregation_data_extension: 'a reusable key figure has no other member to refer to',
+  node_expanded: 'a reusable key figure has no child members',
+  technical_name: 'its technical name is the name of the component',
+  calculation_priority: 'it takes effect in the symmetrical calculation mode of a query and is set on the member there',
+};
+
+export function hasMeasureSettings(settings: MeasureSettings): boolean {
+  return settings.properties !== undefined || settings.folder !== undefined;
+}
+
+/** Check the settings and resolve what they need from the backend, before anything is written. */
+export async function prepareMeasureSettings(
+  client: BwClient,
+  kind: 'rkf' | 'ckf',
+  provider: () => Promise<string>,
+  settings: MeasureSettings
+): Promise<PreparedMeasureSettings> {
+  const props = settings.properties;
+  for (const [key, why] of Object.entries(MEASURE_PROPERTIES_REFUSED)) {
+    if (props && (props as Record<string, unknown>)[key] !== undefined) {
+      throw new Error(`properties.${key} does not apply to a reusable key figure: ${why}.`);
+    }
+  }
+  if (settings.folder !== undefined && typeof settings.folder !== 'string') {
+    throw new Error('folder must be a string.');
+  }
+  const folder = settings.folder ? await resolveKeyFigureFolder(client, await provider(), kind, settings.folder) : settings.folder;
+  const requests = (['currency', 'unit'] as const).flatMap((kind) => {
+    const spec = props?.[`${kind}_conversion`];
+    return spec ? [{ kind, spec }] : [];
+  });
+  const conversions: PreparedConversions =
+    requests.length > 0 ? await prepareConversions(client, await provider(), requests) : { elements: new Map(), definitions: [] };
+  if (props) {
+    // Refuses unknown keys and invalid values here instead of after the component exists.
+    const probe = measureProbeMember(kind);
+    applyMemberProperties(probe, props, probe, conversions.elements);
+  }
+  return { settings: { ...settings, folder }, conversions };
+}
+
+const measureProbeMember = (kind: 'rkf' | 'ckf'): string =>
+  `<Qry:members xsi:type="Qry:${kind === 'ckf' ? 'MemberFormula' : 'MemberSelection'}" id="PROBE"><Qry:description/><Qry:calculation/><Qry:signInversion/><Qry:hidden/><Qry:scaling/><Qry:decimals/></Qry:members>`;
+
+/** The member element of the main component, which carries what the key figure shows. */
+function mainMember(doc: string): { start: number; end: number; xml: string } {
+  const mainStart = doc.indexOf('<Qry:mainComponent');
+  if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
+  const m = /<Qry:member\b[^>]*>[\s\S]*?<\/Qry:member>/.exec(doc.slice(mainStart));
+  if (!m) throw new Error('Document has no <Qry:member> in the main component.');
+  return { start: mainStart + m.index, end: mainStart + m.index + m[0].length, xml: m[0] };
+}
+
+/** Apply folder and member properties to the document of a reusable key figure. */
+export function applyMeasureSettings(doc: string, prepared: PreparedMeasureSettings, applied: string[]): string {
+  const { settings, conversions } = prepared;
+  let next = doc;
+  if (settings.folder !== undefined) {
+    const mainStart = next.indexOf('<Qry:mainComponent');
+    if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
+    const openEnd = next.indexOf('>', mainStart);
+    let open = next.slice(mainStart, openEnd).replace(/\sfolder="[^"]*"/, '');
+    if (settings.folder) open += ` folder="${escapeXml(settings.folder)}"`;
+    next = next.slice(0, mainStart) + open + next.slice(openEnd);
+    applied.push(settings.folder ? `folder set to "${settings.folder}"` : 'taken out of its folder');
+  }
+  if (settings.properties) {
+    const props = settings.properties;
+    const touchesConversions = props.currency_conversion !== undefined || props.unit_conversion !== undefined;
+    const before = touchesConversions ? conversionVariableIds(next) : undefined;
+    const member = mainMember(next);
+    // The member helpers work on the element name a structure uses.
+    const asStructureMember =
+      '<Qry:members' + member.xml.slice('<Qry:member'.length, -'</Qry:member>'.length) + '</Qry:members>';
+    const updated = applyMemberProperties(asStructureMember, props, next, conversions.elements);
+    const back = '<Qry:member' + updated.slice('<Qry:members'.length, -'</Qry:members>'.length) + '</Qry:member>';
+    next = next.slice(0, member.start) + back + next.slice(member.end);
+    next = embedVariableDefinitions(next, conversions.definitions);
+    if (before) next = dropUnusedConversionVariables(next, before);
+    applied.push(`properties set: ${Object.keys(props).join(', ')}`);
+  }
+  return next;
+}
+
+// ── Base and restrictions of a reusable restricted key figure ───────────────
+
+/**
+ * A restriction of a reusable RKF: fixed values checked against the InfoProvider
+ * (`characteristic`), or the form a structure member takes (`infoobject`), which also
+ * holds variables.
+ */
+export type RkfRestrictionInput = (RkfRestriction | KeyFigureRestriction) & {
+  /** Keep the restriction when the query is filtered or drilled down by the characteristic. */
+  constant_selection?: boolean;
+};
+
+const isMemberForm = (r: RkfRestrictionInput): r is KeyFigureRestriction & { constant_selection?: boolean } =>
+  typeof (r as KeyFigureRestriction).infoobject === 'string' && (r as KeyFigureRestriction).infoobject !== '';
+
+const restrictionCharacteristic = (r: RkfRestrictionInput): string =>
+  (isMemberForm(r) ? r.infoobject : ((r as RkfRestriction).characteristic ?? '')).toUpperCase();
+
+export function checkRkfRestrictions(restrictions: RkfRestrictionInput[]): void {
+  const seen = new Set<string>();
+  for (const r of restrictions) {
+    const characteristic = restrictionCharacteristic(r);
+    if (!characteristic) throw new Error('Each restriction requires a characteristic (or infoobject).');
+    if (seen.has(characteristic)) throw new Error(`Characteristic '${characteristic}' is restricted twice; pass one entry per characteristic.`);
+    seen.add(characteristic);
+    if (isMemberForm(r)) {
+      if ((r as unknown as RkfRestriction).characteristic) {
+        throw new Error(`Restriction on '${characteristic}': pass either characteristic or infoobject, not both.`);
+      }
+      continue;
+    }
+    const legacy = r as RkfRestriction;
+    if (!Array.isArray(legacy.values) || legacy.values.length === 0) {
+      throw new Error(`Restriction on '${characteristic}' requires a non-empty values array.`);
+    }
+    for (const v of legacy.values as RkfRestrictionValue[]) {
+      if (!v.low) throw new Error(`Restriction on '${characteristic}' has a value without 'low'.`);
+      if ((legacy.operator ?? 'Equal') === 'Between' && !v.high) {
+        throw new Error(`Between restriction on '${characteristic}' requires 'high' for every value.`);
+      }
+    }
+  }
+}
+
+export interface PreparedRkfRestrictions {
+  groupsXml: string;
+  definitions: ResolvedVariable[];
+  count: number;
+}
+
+/** Validate the restrictions and build their groups; nothing is written. */
+export async function prepareRkfRestrictions(
+  client: BwClient,
+  provider: string,
+  restrictions: RkfRestrictionInput[]
+): Promise<PreparedRkfRestrictions> {
+  checkRkfRestrictions(restrictions);
+  const memberForm = restrictions.filter(isMemberForm);
+  const variables = await resolveRestrictionVariables(client, memberForm);
+  await resolveRestrictionNodes(client, provider, memberForm);
+  const parts: string[] = [];
+  for (const r of restrictions) {
+    const characteristic = restrictionCharacteristic(r);
+    const constant = r.constant_selection ? ' constantSelection="true"' : '';
+    if (isMemberForm(r)) {
+      const { constant_selection: _constant, ...restriction } = r;
+      const group = buildRestrictionGroups([restriction], variables).trim();
+      parts.push(group.replace(/^<Qry:groups\b/, `<Qry:groups${constant}`));
+      continue;
+    }
+    const legacy = r as RkfRestriction;
+    const operator = legacy.operator ?? 'Equal';
+    const tokens: string[] = [];
+    for (const v of legacy.values as RkfRestrictionValue[]) {
+      const validated = await validateValue(client, characteristic, provider, v.low, operator === 'Between' ? v.high : undefined);
+      tokens.push(buildRestrictionToken(operator, legacy.exclude === true, validated));
+    }
+    parts.push(`<Qry:groups${constant} infoObject="${characteristic}">${tokens.join('')}</Qry:groups>`);
+  }
+  return { groupsXml: parts.join(''), definitions: variables.definitions, count: restrictions.length };
+}
+
+export interface PreparedRkfBase {
+  groupXml: string;
+  label: string;
+  component?: { uid: string; xml: string };
+}
+
+const MEASURE_SUBCOMPONENT_RE =
+  /<Qry:subComponents\b[^>]*?xsi:type="Qry:(?:RestrictedMeasure|CalculatedMeasure)"[^>]*>/g;
+
+/** Technical names of the key figures a component document embeds. */
+function embeddedMeasureNames(body: string): string[] {
+  return [...body.matchAll(MEASURE_SUBCOMPONENT_RE)]
+    .map((m) => m[0].match(/\btechnicalName="([^"]+)"/)?.[1])
+    .filter((n): n is string => !!n);
+}
+
+async function readMeasureDocument(client: BwClient, technicalName: string): Promise<string> {
+  const kind = await resolveComponentKind(client, technicalName);
+  const { body } = await client.get(
+    `/sap/bw/modeling/${kind}/${bwSeg(technicalName.toLowerCase())}/a`,
+    kind === 'ckf' ? ckfAccept() : rkfAccept()
+  );
+  return body;
+}
+
+/**
+ * Refuse a base that leads back to the key figure itself. The backend reports such a
+ * cycle as an error and stores the key figure nevertheless.
+ */
+async function assertNoCycle(client: BwClient, ownName: string, baseName: string, baseBody: string): Promise<void> {
+  const seen = new Set<string>([baseName]);
+  let pending = embeddedMeasureNames(baseBody);
+  for (let depth = 0; depth < 20 && pending.length > 0; depth++) {
+    const next: string[] = [];
+    for (const name of pending) {
+      if (name === ownName) {
+        throw new Error(`'${baseName}' is itself built on '${ownName}': basing '${ownName}' on it would be a cycle.`);
+      }
+      if (seen.has(name)) continue;
+      seen.add(name);
+      next.push(...embeddedMeasureNames(await readMeasureDocument(client, name)));
+    }
+    pending = next;
+  }
+}
+
+/** Resolve the key figure an RKF restricts: a basic key figure or a reusable RKF/CKF. */
+export async function prepareRkfBase(
+  client: BwClient,
+  baseKeyFigure: string | undefined,
+  baseComponent: string | undefined,
+  ownName?: string
+): Promise<PreparedRkfBase | undefined> {
+  if (baseKeyFigure && baseComponent) {
+    throw new Error('Pass either base_key_figure or base_component, not both.');
+  }
+  if (baseKeyFigure) {
+    const kyf = baseKeyFigure.toUpperCase();
+    return {
+      label: kyf,
+      groupXml: `<Qry:groups description="Key Figures" infoObject="1KYFNM"><Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" fromValueDesc="${escapeXml(kyf)}" operator="Equal"><Qry:fromValue><Qry:type>Value</Qry:type><Qry:value>${escapeXml(kyf)}</Qry:value></Qry:fromValue></Qry:tokens></Qry:groups>`,
+    };
+  }
+  if (!baseComponent) return undefined;
+  const name = baseComponent.toUpperCase();
+  if (ownName && name === ownName) throw new Error(`'${name}' cannot be based on itself.`);
+  const body = await readMeasureDocument(client, name);
+  if (ownName) await assertNoCycle(client, ownName, name, body);
+  const main = body.match(/<Qry:mainComponent[\s\S]*<\/Qry:mainComponent>/)?.[0];
+  const uid = main?.match(/\bid="([^"]+)"/)?.[1];
+  if (!main || !uid) throw new Error(`Could not read the definition of component '${name}'.`);
+  const xml = main
+    .replace(/^<Qry:mainComponent/, '<Qry:subComponents')
+    .replace(/<\/Qry:mainComponent>$/, '</Qry:subComponents>')
+    .replace(/<Qry:entityProperties[\s\S]*?<\/Qry:entityProperties>/, '');
+  return {
+    label: name,
+    component: { uid, xml },
+    groupXml: `<Qry:groups description="Key Figures" infoObject="1KYFNM"><Qry:tokens xsi:type="Qry:SelectionTokenForComponent" component="${uid}"/></Qry:groups>`,
+  };
+}
+
+/**
+ * Take out embedded components nothing refers to any more: the previous base, the
+ * variables of replaced restrictions. The backend refuses a document that carries one.
+ */
+function dropUnreferencedSubComponents(doc: string): string {
+  let out = doc;
+  for (let pass = 0; pass < 10; pass++) {
+    const mainStart = out.indexOf('<Qry:mainComponent');
+    if (mainStart === -1) return out;
+    const head = out.slice(0, mainStart);
+    let removed = false;
+    for (const m of head.matchAll(/<Qry:subComponents\b[^>]*>/g)) {
+      const id = m[0].match(/\bid="([^"]+)"/)?.[1];
+      const end = head.indexOf('</Qry:subComponents>', m.index);
+      if (!id || end === -1) continue;
+      const blockEnd = end + '</Qry:subComponents>'.length;
+      const rest = out.slice(0, m.index) + out.slice(blockEnd);
+      if (rest.includes(`"${id}"`)) continue;
+      out = rest;
+      removed = true;
+      break;
+    }
+    if (!removed) return out;
+  }
+  return out;
+}
+
+/**
+ * Write base and restrictions into the member of an RKF document. The restrictions
+ * replace the whole set; without them the existing ones stay.
+ */
+export function applyRkfSelection(
+  doc: string,
+  base: PreparedRkfBase | undefined,
+  restrictions: PreparedRkfRestrictions | undefined
+): string {
+  let next = doc;
+  if (base?.component) next = ensureSubComponent(next, base.component.uid, base.component.xml);
+  if (restrictions) next = embedVariableDefinitions(next, restrictions.definitions);
+  const member = mainMember(next);
+  const { keyFigureGroup, others } = splitMemberGroups(member.xml);
+  const groups = `${base?.groupXml ?? keyFigureGroup ?? ''}${restrictions ? restrictions.groupsXml : others.join('')}`;
+  const stripped = member.xml
+    .replace(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '')
+    .replace(/<\/Qry:member>$/, `${groups}</Qry:member>`);
+  next = next.slice(0, member.start) + stripped + next.slice(member.end);
+  return dropUnreferencedSubComponents(next);
+}
+
 // ── bw_update_rkf ────────────────────────────────────────────────────────────
 
-export interface UpdateRkfArgs {
+export interface UpdateRkfArgs extends MeasureSettings {
   component_name: string;
   description?: string;
   base_key_figure?: string;
+  /** Reusable RKF or CKF the key figure restricts, in place of a basic key figure. */
+  base_component?: string;
   /** Replaces ALL characteristic restrictions when given. */
-  restrictions?: RkfRestriction[];
+  restrictions?: RkfRestrictionInput[];
   transport_request?: string;
 }
 
@@ -970,7 +1350,7 @@ interface ValidatedValue {
 }
 
 /** Validate one restriction value and return its internal key plus display text. */
-async function validateValue(
+export async function validateValue(
   client: BwClient,
   characteristic: string,
   provider: string,
@@ -1047,51 +1427,37 @@ function splitMemberGroups(memberXml: string): { keyFigureGroup?: string; others
  */
 export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promise<string> {
   if (!args.component_name) throw new Error('component_name is required.');
-  if (args.description === undefined && !args.base_key_figure && !args.restrictions) {
-    throw new Error('Nothing to do: pass description, base_key_figure, and/or restrictions.');
+  const settings: MeasureSettings = { properties: args.properties, folder: args.folder };
+  if (
+    args.description === undefined &&
+    !args.base_key_figure &&
+    !args.base_component &&
+    !args.restrictions &&
+    !hasMeasureSettings(settings)
+  ) {
+    throw new Error(
+      'Nothing to do: pass description, base_key_figure, base_component, restrictions, properties and/or folder.'
+    );
   }
-  for (const r of args.restrictions ?? []) {
-    if (!r.characteristic) throw new Error('Each restriction requires a characteristic.');
-    if (!Array.isArray(r.values) || r.values.length === 0) {
-      throw new Error(`Restriction on '${r.characteristic}' requires a non-empty values array.`);
-    }
-    for (const v of r.values as RkfRestrictionValue[]) {
-      if (!v.low) throw new Error(`Restriction on '${r.characteristic}' has a value without 'low'.`);
-      if ((r.operator ?? 'Equal') === 'Between' && !v.high) {
-        throw new Error(`Between restriction on '${r.characteristic}' requires 'high' for every value.`);
-      }
-    }
-  }
+  if (args.restrictions) checkRkfRestrictions(args.restrictions);
 
   const nameUpper = args.component_name.toUpperCase();
   const path = `/sap/bw/modeling/rkf/${bwSeg(nameUpper.toLowerCase())}/a`;
 
-  // The provider is needed to validate restriction values, and validation must happen
-  // before the document is locked.
-  let groupsXml: string | undefined;
-  if (args.restrictions) {
+  // Everything that needs the backend is resolved before the document is locked.
+  let providerName: string | undefined;
+  const provider = async (): Promise<string> => {
+    if (providerName) return providerName;
     const { body } = await client.get(path, rkfAccept());
-    const provider = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
-    if (!provider) throw new Error(`Could not determine the InfoProvider of RKF '${nameUpper}'.`);
-    const parts: string[] = [];
-    for (const r of args.restrictions) {
-      const characteristic = r.characteristic.toUpperCase();
-      const operator = r.operator ?? 'Equal';
-      const tokens: string[] = [];
-      for (const v of r.values as RkfRestrictionValue[]) {
-        const validated = await validateValue(
-          client,
-          characteristic,
-          provider,
-          v.low,
-          operator === 'Between' ? v.high : undefined
-        );
-        tokens.push(buildRestrictionToken(operator, r.exclude === true, validated));
-      }
-      parts.push(`<Qry:groups infoObject="${characteristic}">${tokens.join('')}</Qry:groups>`);
-    }
-    groupsXml = parts.join('');
-  }
+    providerName = body.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]*)"/)?.[1];
+    if (!providerName) throw new Error(`Could not determine the InfoProvider of RKF '${nameUpper}'.`);
+    return providerName;
+  };
+  const base = await prepareRkfBase(client, args.base_key_figure, args.base_component, nameUpper);
+  const restrictions = args.restrictions
+    ? await prepareRkfRestrictions(client, await provider(), args.restrictions)
+    : undefined;
+  const preparedSettings = await prepareMeasureSettings(client, 'rkf', provider, settings);
 
   const applied: string[] = [];
   const { messages, document } = await withElementDocument(
@@ -1099,49 +1465,29 @@ export async function bwUpdateRkf(client: BwClient, args: UpdateRkfArgs): Promis
     'rkf',
     nameUpper,
     (doc) => {
-      const mainStart = doc.indexOf('<Qry:mainComponent');
-      if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
-      const head = doc.slice(0, mainStart);
-      let main = doc.slice(mainStart);
+      applied.length = 0;
+      let next = doc;
 
       if (args.description !== undefined) {
+        const mainStart = next.indexOf('<Qry:mainComponent');
+        if (mainStart === -1) throw new Error('Document has no <Qry:mainComponent>.');
         const descEsc = escapeXml(args.description);
-        main = main
-          .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
-          .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
+        next =
+          next.slice(0, mainStart) +
+          next
+            .slice(mainStart)
+            .replace(/<Qry:description\b[^>]*?\/>/g, `<Qry:description default="false" value="${descEsc}"/>`)
+            .replace(/(<Qry:entityProperties\b[^>]*?adtCore:description=")[^"]*"/, `$1${descEsc}"`);
         applied.push(`description set to "${args.description}"`);
       }
 
-      if (args.base_key_figure || groupsXml !== undefined) {
-        const memberMatch = main.match(/<Qry:member\b[^>]*?>[\s\S]*?<\/Qry:member>/);
-        if (!memberMatch) throw new Error('Document has no <Qry:member> in the main component.');
-        const memberXml = memberMatch[0];
-        const { keyFigureGroup, others, firstGroupIdx } = splitMemberGroups(memberXml);
-
-        let kyfGroup = keyFigureGroup;
-        if (args.base_key_figure) {
-          const kyf = args.base_key_figure.toUpperCase();
-          kyfGroup = `<Qry:groups description="Key Figures" infoObject="1KYFNM"><Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="keyFigure" fromValueDesc="${escapeXml(kyf)}" operator="Equal"><Qry:fromValue><Qry:type>Value</Qry:type><Qry:value>${escapeXml(kyf)}</Qry:value></Qry:fromValue></Qry:tokens></Qry:groups>`;
-          applied.push(`base key figure set to ${kyf}`);
-        }
-        const keptOthers = groupsXml !== undefined ? '' : others.join('');
-        if (groupsXml !== undefined) {
-          applied.push(`${args.restrictions!.length} restriction(s) replaced the previous set`);
-        }
-
-        // Strip all existing groups and re-emit them where the first one stood, so the
-        // surrounding member properties keep their order.
-        let stripped = memberXml.replace(/<Qry:groups\b[^>]*?(\/>|>[\s\S]*?<\/Qry:groups>)/g, '');
-        const newGroups = `${kyfGroup ?? ''}${keptOthers}${groupsXml ?? ''}`;
-        if (firstGroupIdx === -1) {
-          stripped = stripped.replace(/<\/Qry:member>$/, `${newGroups}</Qry:member>`);
-        } else {
-          stripped = stripped.replace(/<\/Qry:member>$/, `${newGroups}</Qry:member>`);
-        }
-        main = main.replace(memberXml, stripped);
+      if (base || restrictions) {
+        next = applyRkfSelection(next, base, restrictions);
+        if (base) applied.push(`base key figure set to ${base.label}`);
+        if (restrictions) applied.push(`${restrictions.count} restriction(s) replaced the previous set`);
       }
 
-      return head + main;
+      return applyMeasureSettings(next, preparedSettings, applied);
     },
     args.transport_request?.toUpperCase()
   );
@@ -1172,9 +1518,16 @@ export interface StructureMemberSpec {
   component_name?: string;
   /** Basic key figure InfoObject the member shows. Alternative to component_name. */
   key_figure?: string;
-  /** Member text; defaults to the referenced component / key figure name. */
+  /** Formula the member calculates from other members of the structure. Alternative to component_name / key_figure. */
+  formula?: FormulaNode;
+  /** Exception aggregation of a formula member. */
+  exception_aggregation?: ExceptionAggregation | false;
+  /** Member text; defaults to the referenced component / key figure name. Required for a formula or selection member. */
   description?: string;
-  /** Additional characteristic restrictions, applied as further selection groups. */
+  /**
+   * Characteristic restrictions. With component_name or key_figure they narrow that key
+   * figure; on their own they make a selection member without a key figure.
+   */
   restrictions?: KeyFigureRestriction[];
   /** Display and planning properties. */
   properties?: MemberProperties;
@@ -1208,11 +1561,27 @@ export function buildStructureMember(
    * `Qry:childMembers`. Writing a nested member under the top-level name does not
    * fail — the backend drops it and still reports the save as consistent.
    */
-  tag: 'members' | 'childMembers' = 'members'
+  tag: 'members' | 'childMembers' = 'members',
+  variables: RestrictionVariables = NO_RESTRICTION_VARIABLES
 ): string {
   const label = spec.description ?? spec.component_name?.toUpperCase() ?? spec.key_figure?.toUpperCase() ?? '';
   const descEsc = escapeXml(label);
-  const restrictionGroups = buildRestrictionGroups(spec.restrictions);
+
+  // A formula member and a selection member without a key figure take the form they have
+  // in a query structure; only the element name differs for a nested member.
+  if (spec.formula !== undefined || (!componentId && !spec.key_figure)) {
+    let own: string;
+    if (spec.formula !== undefined) {
+      own = buildFormulaMember(vid, descEsc, renderFormulaNode(spec.formula, doc, 'Qry:formulaToken', structureFormulaOperand(doc)));
+      const aggregation = normalizeExceptionAggregation(spec.exception_aggregation);
+      if (aggregation !== undefined) own = setMemberChildElement(own, 'exceptionAggregation', excAggEl(aggregation));
+    } else {
+      own = buildSelectionMember(vid, descEsc, spec.restrictions!, variables);
+    }
+    if (tag === 'childMembers') own = asChildMember(own);
+    return spec.properties ? applyMemberProperties(own, spec.properties, doc) : own;
+  }
+  const restrictionGroups = buildRestrictionGroups(spec.restrictions, variables);
 
   // `default="false"` is what marks the text as the member's own. Without it the
   // backend treats whatever is sent as a default and overwrites it with the text of
@@ -1252,6 +1621,77 @@ ${restrictionGroups}</Qry:${tag}>`;
   return spec.properties ? applyMemberProperties(member, spec.properties, doc) : member;
 }
 
+/** What a member spec describes; refuses a spec that names more than one kind or none. */
+function checkMemberSpec(spec: StructureMemberSpec): 'component' | 'key_figure' | 'formula' | 'selection' {
+  const hasFormula = spec.formula !== undefined && spec.formula !== null;
+  const named = [spec.component_name, spec.key_figure].filter((v) => !!v).length + (hasFormula ? 1 : 0);
+  const hasRestrictions = Array.isArray(spec.restrictions) && spec.restrictions.length > 0;
+  if (named > 1) {
+    throw new Error('A structure member takes one of component_name, key_figure or formula, not several.');
+  }
+  if (named === 0 && !hasRestrictions) {
+    throw new Error(
+      'A structure member requires component_name, key_figure, formula, or restrictions on their own (a selection member).'
+    );
+  }
+  if (hasFormula && hasRestrictions) throw new Error('A formula member carries no restrictions.');
+  if ((hasFormula || named === 0) && !spec.description) {
+    throw new Error('A formula member and a selection member require a description.');
+  }
+  if (!hasFormula && normalizeExceptionAggregation(spec.exception_aggregation)) {
+    throw new Error('exception_aggregation applies to a formula member only.');
+  }
+  return hasFormula ? 'formula' : spec.component_name ? 'component' : spec.key_figure ? 'key_figure' : 'selection';
+}
+
+/**
+ * Member and component operands of a formula in a reusable structure. Both name a member
+ * of the structure itself: the document has no rows or columns to look the member up in.
+ */
+function structureFormulaOperand(doc: string): FormulaOperandHook {
+  return (node, tag) => {
+    if (node['type'] === 'member') {
+      const ref = (node['member_id'] ?? node['description']) as string | undefined;
+      if (!ref) throw new Error('Formula member operand requires member_id or description.');
+      const target = resolveStructureMember(doc, ref, 'formula member operand');
+      return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${target.id}" operandType="Member"/>`;
+    }
+    if (node['type'] === 'component') {
+      const name = String(node['component_name'] ?? '').toUpperCase();
+      if (!name) throw new Error('Formula component operand requires component_name.');
+      const uid = findSubComponentIdByTechnicalName(doc, name);
+      const matches = uid
+        ? walkMembers(structureMembersRegion(doc).xml).filter((m) => m.full.includes(`component="${uid}"`))
+        : [];
+      if (matches.length === 0) {
+        throw new Error(`Formula component operand: no member of the structure shows '${name}' — add it as a member first.`);
+      }
+      if (matches.length > 1) {
+        throw new Error(`Formula component operand: ${matches.length} members show '${name}' — name one with a member operand.`);
+      }
+      return `<${tag} xsi:type="Qry:FormulaMemberOperand" member="${matches[0].id}" operandType="Member"/>`;
+    }
+    return undefined;
+  };
+}
+
+/** Variables the members name, in restrictions and in formulas, resolved for embedding. */
+async function resolveMemberVariables(
+  client: BwClient,
+  specs: StructureMemberSpec[]
+): Promise<{ restrictions: RestrictionVariables; definitions: ResolvedVariable[] }> {
+  const restrictions = await resolveRestrictionVariables(client, specs.flatMap((spec) => spec.restrictions ?? []));
+  const names = new Set<string>();
+  for (const spec of specs) collectFormulaVariables(spec.formula, names);
+  const definitions = [...restrictions.definitions];
+  for (const name of names) {
+    const resolved = await resolveVariable(client, name);
+    assertFormulaVariable(name, resolved.characteristic, resolved.subComponentXml);
+    definitions.push(resolved);
+  }
+  return { restrictions, definitions };
+}
+
 /**
  * Validate one member spec and, for a component reference, fetch both its id and the
  * sub-component block the structure has to carry for it.
@@ -1261,12 +1701,7 @@ async function resolveMemberSpec(
   spec: StructureMemberSpec,
   cache: Map<string, { uid: string; xml: string }>
 ): Promise<{ uid: string; xml: string } | undefined> {
-  if (!spec.component_name && !spec.key_figure) {
-    throw new Error('A structure member requires either component_name or key_figure.');
-  }
-  if (spec.component_name && spec.key_figure) {
-    throw new Error('A structure member takes either component_name or key_figure, not both.');
-  }
+  checkMemberSpec(spec);
   if (!spec.component_name) return undefined;
   const key = spec.component_name.toUpperCase();
   const cached = cache.get(key);
@@ -1284,6 +1719,15 @@ function structureMembersRegion(doc: string): { start: number; end: number; xml:
   const closeIdx = doc.indexOf('</Qry:mainComponent>', openEnd);
   if (closeIdx === -1) throw new Error('Unterminated <Qry:mainComponent>.');
   return { start: openEnd, end: closeIdx, xml: doc.slice(openEnd, closeIdx) };
+}
+
+/** Apply display settings to the main component of a structure document. */
+function setMainComponentSettings(doc: string, settings: StructureSettings): string {
+  const start = doc.indexOf('<Qry:mainComponent');
+  const close = '</Qry:mainComponent>';
+  const end = doc.indexOf(close, start);
+  if (start === -1 || end === -1) throw new Error('Document has no <Qry:mainComponent>.');
+  return doc.slice(0, start) + applyStructureSettings(doc.slice(start, end + close.length), settings) + doc.slice(end + close.length);
 }
 
 /**
@@ -1441,11 +1885,79 @@ function resolveStructureMember(
 
 // ── bw_create_structure ──────────────────────────────────────────────────────
 
+interface QueryStructureSource {
+  kind: 'key_figures' | 'characteristics';
+  provider: string;
+  /** Member elements of the query structure, under virtual ids. */
+  membersXml: string;
+  memberCount: number;
+  /** Components and variables the members name, as the query embeds them. */
+  subComponents: { id: string; xml: string }[];
+  visibility?: string;
+  suppressZeros?: boolean;
+}
+
+/** Read the structure a query defines for itself, ready to be saved as a reusable one. */
+async function readQueryStructure(
+  client: BwClient,
+  queryName: string,
+  kind: 'key_figures' | 'characteristics'
+): Promise<QueryStructureSource> {
+  const queryUpper = queryName.toUpperCase();
+  const { body } = await client.get(`/sap/bw/modeling/query/${bwSeg(queryName.toLowerCase())}/a`, queryAccept());
+  const doc = stripCheckMarkers(body);
+  const label = kind === 'characteristics' ? 'characteristic' : 'key figure';
+  const hit = findStructure(doc, kind);
+  if (!hit) throw new Error(`Query '${queryUpper}' has no ${label} structure.`);
+  const open = hit.element.slice(0, hit.element.indexOf('>'));
+  if (/\breusable="true"/.test(open)) {
+    throw new Error(
+      `The ${label} structure of query '${queryUpper}' is already the reusable structure ` +
+        `'${open.match(/\btechnicalName="([^"]*)"/)?.[1] ?? ''}'.`
+    );
+  }
+  const first = hit.element.search(/<Qry:members\b/);
+  if (first === -1) throw new Error(`The ${label} structure of query '${queryUpper}' has no members.`);
+  const original = hit.element.slice(first, hit.element.lastIndexOf('</Qry:'));
+  const members = walkMembers(original);
+  const ids = new Map<string, string>();
+  members.forEach((m, idx) => {
+    if (m.id !== '' && !ids.has(m.id)) ids.set(m.id, `!VIRTUAL-${idx + 1}`);
+  });
+  const subComponents: { id: string; xml: string }[] = [];
+  for (const m of doc.matchAll(/<Qry:subComponents\b[^>]*?(?:\/>|>[\s\S]*?<\/Qry:subComponents>)/g)) {
+    const id = m[0].match(/^<Qry:subComponents\b[^>]*?\bid="([^"]+)"/)?.[1];
+    if (id && (original.includes(`"${id}"`) || original.includes(`>${id}<`))) subComponents.push({ id, xml: m[0] });
+  }
+  const provider = doc.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/)?.[1];
+  if (!provider) throw new Error(`Query '${queryUpper}' names no InfoProvider.`);
+  const head = hit.element.slice(0, first);
+  const suppress = open.match(/\bsuppressZeros="([^"]*)"/)?.[1];
+  return {
+    kind,
+    provider,
+    membersXml: remapIds(original, ids),
+    memberCount: members.length,
+    subComponents,
+    visibility: head.match(/<Qry:visibility>([^<]+)<\/Qry:visibility>/)?.[1],
+    suppressZeros: suppress === undefined ? undefined : suppress === 'true',
+  };
+}
+
 export interface CreateStructureArgs {
-  provider_name: string;
+  /** InfoProvider the structure is defined on; with from_query the InfoProvider of that query. */
+  provider_name?: string;
   technical_name: string;
   description: string;
   members?: StructureMemberSpec[];
+  /** Query whose own structure becomes the reusable structure, and is replaced by it there. */
+  from_query?: string;
+  /** Which structure of from_query is taken (default "key_figures"). */
+  query_structure?: 'key_figures' | 'characteristics';
+  /** "Standard" or "SwitchableViaVariable". */
+  visibility?: string;
+  /** Whether zero suppression of a query applies to the structure (the backend default is true). */
+  suppress_zeros?: boolean;
   info_area?: string;
   package?: string;
   transport_request?: string;
@@ -1456,11 +1968,22 @@ export interface CreateStructureArgs {
  * only establishes the (empty) component, the members go in with the following PUT.
  */
 export async function bwCreateStructure(client: BwClient, args: CreateStructureArgs): Promise<string> {
-  if (!args.provider_name) throw new Error('provider_name is required.');
   if (!args.technical_name) throw new Error('technical_name is required.');
   if (!args.description) throw new Error('description is required.');
+  if (args.from_query && args.members?.length) {
+    throw new Error('from_query takes the members of the query structure; members cannot be given with it.');
+  }
+  const source = args.from_query
+    ? await readQueryStructure(client, args.from_query, args.query_structure ?? 'key_figures')
+    : undefined;
+  if (source && args.provider_name && args.provider_name.toUpperCase() !== source.provider) {
+    throw new Error(
+      `Query '${args.from_query!.toUpperCase()}' is built on '${source.provider}'; its structure cannot be saved on '${args.provider_name.toUpperCase()}'.`
+    );
+  }
+  if (!source && !args.provider_name) throw new Error('provider_name is required.');
 
-  const provider = args.provider_name.toUpperCase();
+  const provider = source?.provider ?? args.provider_name!.toUpperCase();
   const nameUpper = args.technical_name.toUpperCase();
   const nameLower = args.technical_name.toLowerCase();
   const pkg = args.package ?? '$TMP';
@@ -1482,6 +2005,32 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
   for (const spec of args.members ?? []) {
     componentRefs.push(await resolveMemberSpec(client, spec, componentCache));
   }
+  const memberVariables = await resolveMemberVariables(client, args.members ?? []);
+  const settings: StructureSettings = {
+    visibility: args.visibility ?? source?.visibility,
+    suppress_zeros: args.suppress_zeros ?? source?.suppressZeros,
+  };
+  const hasSettings = settings.visibility !== undefined || settings.suppress_zeros !== undefined;
+  if (hasSettings) applyStructureSettings('<Qry:mainComponent></Qry:mainComponent>', settings);
+
+  const addMembers = (doc: string): string => {
+    let next = embedVariableDefinitions(doc, memberVariables.definitions);
+    (args.members ?? []).forEach((spec, idx) => {
+      const ref = componentRefs[idx];
+      if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
+      const vid = allocateVirtualId(next);
+      next = insertStructureMember(
+        next,
+        buildStructureMember(vid, spec, ref?.uid, next, 'members', memberVariables.restrictions),
+        undefined,
+        undefined
+      );
+    });
+    return next;
+  };
+  // A member that cannot be built must stop the call here: once the structure is created,
+  // a failure would leave it behind without members.
+  addMembers('<Qry:queryResource><Qry:mainComponent id="DRYRUN"></Qry:mainComponent></Qry:queryResource>');
 
   const existResult = await client.rawGet(
     `/sap/bw/modeling/queryint?action=compexist&compid=${encodeURIComponent(nameLower)}&type=ELEM`,
@@ -1563,25 +2112,20 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
   }
 
   let messages: string[] = [];
-  if (args.members?.length) {
+  if (args.members?.length || hasSettings || source) {
     const infoAreaEl = infoArea ? `<infoArea>${escapeXml(infoArea)}</infoArea>` : '';
     ({ messages } = await withElementDocument(
       createClientFromEnv(),
       'structure',
       nameLower,
       (doc) => {
-        let next = doc;
-        args.members!.forEach((spec, idx) => {
-          const ref = componentRefs[idx];
-          if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
-          const vid = allocateVirtualId(next);
-          next = insertStructureMember(
-            next,
-            buildStructureMember(vid, spec, ref?.uid, next),
-            undefined,
-            undefined
-          );
-        });
+        let next = addMembers(doc);
+        if (source) {
+          for (const sub of source.subComponents) next = ensureSubComponent(next, sub.id, sub.xml);
+          const region = structureMembersRegion(next);
+          next = next.slice(0, region.end) + source.membersXml + next.slice(region.end);
+        }
+        if (hasSettings) next = setMainComponentSettings(next, settings);
         if (infoAreaEl && !next.includes('<infoArea>')) {
           next = next.replace(/(<adtCore:packageRef\b[^>]*?(?:\/>|<\/adtCore:packageRef>))/, `$1${infoAreaEl}`);
         }
@@ -1591,16 +2135,44 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
     ));
   }
 
-  const storedMembers = args.members?.length ? await countStoredMembers(nameLower) : 0;
-  if (storedMembers !== (args.members?.length ?? 0)) {
+  const expectedMembers = source ? source.memberCount : (args.members ?? []).length;
+  const storedMembers = expectedMembers > 0 ? await countStoredMembers(nameLower) : 0;
+  if (storedMembers !== expectedMembers) {
     throw new Error(
-      `Structure '${nameUpper}' was created but holds ${storedMembers} of ${args.members!.length} member(s) — ` +
+      `Structure '${nameUpper}' was created but holds ${storedMembers} of ${expectedMembers} member(s) — ` +
         'the backend accepted the save and dropped the rest. The structure exists; add the missing ' +
         'members with bw_update_structure once the cause is clear.'
     );
   }
 
   const recorded = transport ? await recordedIn(client, elemUid) : undefined;
+
+  // The query takes the new structure in place of its own, as the modeling tools do after
+  // saving a structure as a reusable one. The structure exists either way.
+  let usedInQuery: Record<string, unknown> = {};
+  if (source) {
+    const queryUpper = args.from_query!.toUpperCase();
+    try {
+      const resolved = await resolveStructure(createClientFromEnv(), nameUpper, 'rows');
+      const { messages: queryMessages } = await withQueryDocument(
+        client,
+        args.from_query!,
+        (doc) => {
+          const hit = findStructure(doc, source.kind);
+          if (!hit) throw new Error(`Query '${queryUpper}' no longer has that structure.`);
+          return replaceStructure(doc, hit, resolved);
+        },
+        transport
+      );
+      usedInQuery = { replaced_in_query: queryUpper, query_check_messages: queryMessages };
+    } catch (err) {
+      throw new Error(
+        `Structure '${nameUpper}' was created from query '${queryUpper}', but the query still holds its own structure: ` +
+          `${err instanceof Error ? err.message : String(err)} Put the new structure in place with ` +
+          'bw_update_query_layout replace_structure, or delete it.'
+      );
+    }
+  }
 
   return JSON.stringify(
     {
@@ -1609,13 +2181,14 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
       technical_name: nameUpper,
       provider_name: provider,
       member_count: storedMembers,
+      ...usedInQuery,
       obj_uri: objUri,
       package: pkg,
       ...(infoArea ? { info_area: infoArea } : {}),
       ...(transport ? { transport_request: transport } : {}),
       ...(recorded ? { recorded_in: recorded } : {}),
       consistency_messages: messages,
-      message: `Structure '${nameUpper}' created on InfoProvider '${provider}' with ${args.members?.length ?? 0} member(s).`,
+      message: `Structure '${nameUpper}' created on InfoProvider '${provider}' with ${storedMembers} member(s).`,
       debug: { elem_uid: elemUid },
     },
     null,
@@ -1626,18 +2199,22 @@ export async function bwCreateStructure(client: BwClient, args: CreateStructureA
 // ── bw_update_structure ──────────────────────────────────────────────────────
 
 export interface StructureOperation {
-  action: 'add_member' | 'remove_member' | 'set_member_properties';
+  action: 'add_member' | 'remove_member' | 'set_member_properties' | 'duplicate_member';
   /** Reusable CKF/RKF the member shows (add_member; also matches on the other actions). */
   component_name?: string;
   /** Basic key figure the member shows (add_member). */
   key_figure?: string;
+  /** Formula of a formula member (add_member). */
+  formula?: FormulaNode;
+  /** Exception aggregation of a formula member (add_member). */
+  exception_aggregation?: ExceptionAggregation | false;
   /** Member id, the unambiguous matcher for remove_member / set_member_properties. */
   member_id?: string;
   /** Member text — set on add_member, a matcher on the other actions. */
   description?: string;
-  /** Additional characteristic restrictions on the member (add_member). */
+  /** Characteristic restrictions of the member (add_member); on their own a selection member. */
   restrictions?: KeyFigureRestriction[];
-  /** Display and planning properties (add_member and set_member_properties). */
+  /** Display and planning properties (add_member, set_member_properties; on duplicate_member applied to the copy). */
   properties?: MemberProperties;
   /**
    * Nest the member under this one, by member id or description. On
@@ -1654,7 +2231,11 @@ export interface StructureOperation {
 export interface UpdateStructureArgs {
   component_name: string;
   description?: string;
-  operations: StructureOperation[];
+  /** "Standard" or "SwitchableViaVariable". */
+  visibility?: string;
+  /** Whether zero suppression of a query applies to the structure. */
+  suppress_zeros?: boolean;
+  operations?: StructureOperation[];
   transport_request?: string;
 }
 
@@ -1669,28 +2250,33 @@ export interface UpdateStructureArgs {
  */
 export async function bwUpdateStructure(client: BwClient, args: UpdateStructureArgs): Promise<string> {
   if (!args.component_name) throw new Error('component_name is required.');
-  if (!Array.isArray(args.operations) || args.operations.length === 0) {
-    throw new Error('operations must be a non-empty array.');
+  const settings: StructureSettings = { visibility: args.visibility, suppress_zeros: args.suppress_zeros };
+  const hasSettings = settings.visibility !== undefined || settings.suppress_zeros !== undefined;
+  const operations = args.operations ?? [];
+  if (!Array.isArray(operations)) throw new Error('operations must be an array.');
+  if (operations.length === 0 && !hasSettings && args.description === undefined) {
+    throw new Error('Nothing to change: pass operations, description, visibility or suppress_zeros.');
   }
+  if (hasSettings) applyStructureSettings('<Qry:mainComponent></Qry:mainComponent>', settings);
 
   const nameUpper = args.component_name.toUpperCase();
   const componentCache = new Map<string, { uid: string; xml: string }>();
 
   // Resolve component references before locking the document.
   const componentRefs: Array<{ uid: string; xml: string } | undefined> = [];
-  for (const op of args.operations) {
+  for (const op of operations) {
     if (op.position !== undefined && (!Number.isInteger(op.position) || op.position < 0)) {
       throw new Error(`${op.action}: position must be a non-negative integer, got ${op.position}.`);
     }
-    if (op.action === 'remove_member' && (op.position !== undefined || op.parent !== undefined)) {
-      throw new Error('remove_member takes neither position nor parent.');
+    if ((op.action === 'remove_member' || op.action === 'duplicate_member') && (op.position !== undefined || op.parent !== undefined)) {
+      throw new Error(`${op.action} takes neither position nor parent.`);
     }
     if (op.action === 'set_member_properties' && !op.properties && op.position === undefined && op.parent === undefined) {
       throw new Error('set_member_properties requires properties, position, or parent.');
     }
     if (op.action === 'add_member') {
       componentRefs.push(await resolveMemberSpec(client, op, componentCache));
-    } else if (op.action === 'remove_member' || op.action === 'set_member_properties') {
+    } else if (op.action === 'remove_member' || op.action === 'set_member_properties' || op.action === 'duplicate_member') {
       if (!op.member_id && !op.description && !op.component_name) {
         throw new Error(`${op.action} requires member_id, description, or component_name.`);
       }
@@ -1704,6 +2290,11 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
     }
   }
 
+  const memberVariables = await resolveMemberVariables(
+    client,
+    operations.filter((op) => op.action === 'add_member')
+  );
+
   const applied: string[] = [];
   // Member count the document should end up with, checked against the saved result.
   // A member the backend does not accept is dropped silently and the save still
@@ -1716,8 +2307,14 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
     'structure',
     nameUpper,
     (doc) => {
-      let next = doc;
+      let next = embedVariableDefinitions(doc, memberVariables.definitions);
       expectedMembers = walkMembers(structureMembersRegion(doc).xml).length;
+
+      if (hasSettings) {
+        const before = next;
+        next = setMainComponentSettings(next, settings);
+        applied.push(next === before ? 'display settings already as requested' : 'display settings of the structure changed');
+      }
 
       if (args.description !== undefined) {
         const descEsc = escapeXml(args.description);
@@ -1732,15 +2329,22 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
         applied.push(`structure description set to "${args.description}"`);
       }
 
-      args.operations.forEach((op, idx) => {
+      operations.forEach((op, idx) => {
         if (op.action === 'add_member') {
           const ref = componentRefs[idx];
           if (ref) next = ensureSubComponent(next, ref.uid, ref.xml);
           const vid = allocateVirtualId(next);
-          const memberXml = buildStructureMember(vid, op, ref?.uid, next, op.parent ? 'childMembers' : 'members');
+          const memberXml = buildStructureMember(
+            vid,
+            op,
+            ref?.uid,
+            next,
+            op.parent ? 'childMembers' : 'members',
+            memberVariables.restrictions
+          );
           next = insertStructureMember(next, memberXml, op.parent, op.position);
-          expectedMembers++;
-          const label = op.component_name?.toUpperCase() ?? op.key_figure?.toUpperCase() ?? '';
+          expectedMembers += walkMembers(memberXml).length;
+          const label = op.component_name?.toUpperCase() ?? op.key_figure?.toUpperCase() ?? op.description ?? '';
           applied.push(
             `member '${label}' added` +
               (op.parent ? ` under '${op.parent}'` : '') +
@@ -1779,6 +2383,15 @@ export async function bwUpdateStructure(client: BwClient, args: UpdateStructureA
           next = next.slice(0, target.start) + next.slice(target.end);
           expectedMembers -= walkMembers(target.full).length;
           applied.push(`member '${target.id}' removed`);
+        } else if (op.action === 'duplicate_member') {
+          if (/^<Qry:childFormulas\b/.test(target.full)) {
+            throw new Error(`duplicate_member: member '${target.id}' is an inverse formula and is copied with its formula only.`);
+          }
+          const copy = copyMemberElement(target.full, next);
+          const copyXml = op.properties ? applyMemberProperties(copy.xml, op.properties, next) : copy.xml;
+          next = next.slice(0, target.end) + copyXml + next.slice(target.end);
+          expectedMembers += copy.count;
+          applied.push(`member '${target.id}' duplicated${copy.count > 1 ? ` with ${copy.count - 1} nested member(s)` : ''}`);
         } else {
           if (op.properties) {
             const updated = applyMemberProperties(target.full, op.properties, next);
@@ -1892,6 +2505,12 @@ export interface UpdateVariableArgs {
   processing_type?: 'UserEntry' | 'CustomerExit' | 'Authorization' | 'ReplacementPath';
   /** Formula variables: the default value, or null to remove it. */
   default_value?: number | null;
+  /** Characteristic value variables: the default values; null or [] removes them. */
+  default_values?: VariableDefaultValue[] | null;
+  /** Hierarchy variables: the hierarchy proposed; null removes it. */
+  default_hierarchy?: string | null;
+  /** Hierarchy node variables: the node proposed; null removes it. */
+  default_node?: VariableDefaultNode | null;
   /** Formula variables of dimension Amount or Price. */
   currency?: string;
   /** Formula variables of dimension Quantity or Price. */
@@ -1923,7 +2542,9 @@ const REPLACEMENT_PATH_CURRENT_MEMBER =
 export function applyVariableChanges(
   doc: string,
   args: UpdateVariableArgs,
-  defaultValue?: VariableDefaultLiteral
+  defaultValue?: VariableDefaultLiteral,
+  /** The checked default of a hierarchy or node variable; null removes it. */
+  hierarchyDefault?: PreparedHierarchyDefault | null,
 ): { document: string; applied: string[] } {
   const applied: string[] = [];
   const mainStart = doc.indexOf('<Qry:mainComponent');
@@ -1944,6 +2565,25 @@ export function applyVariableChanges(
   } else {
     for (const field of ['default_value', 'currency', 'unit'] as const) {
       if (args[field] !== undefined) throw new Error(`${field} can only be changed on a formula variable.`);
+    }
+  }
+
+  const variableType = main.match(/<Qry:type>(CharacteristicValue|HierarchyNodes|Hierarchy|Formula|Text)<\/Qry:type>/)?.[1] ?? '';
+  const representsNow = main.match(/<Qry:represents>([^<]*)<\/Qry:represents>/)?.[1] ?? '';
+  const representsThen = args.represents ?? representsNow;
+  if (args.default_values !== undefined) {
+    if (variableType !== 'CharacteristicValue') {
+      throw new Error('default_values can only be changed on a characteristic value variable.');
+    }
+    checkDefaultValues(representsThen, args.default_values ?? []);
+  } else if (variableType === 'CharacteristicValue' && args.represents !== undefined && args.represents !== representsNow) {
+    try {
+      checkDefaultValues(representsThen, parseDefaultValues(main));
+    } catch (err) {
+      throw new Error(
+        `The default values of the variable do not fit "${representsThen}" (${err instanceof Error ? err.message : String(err)}). ` +
+          'Pass default_values with the change, or [] to remove them.'
+      );
     }
   }
 
@@ -1992,6 +2632,42 @@ export function applyVariableChanges(
       `<Qry:defaultValues>${defaultSelectionXml('1FORMULA', defaultValue.literal ?? undefined)}</Qry:defaultValues>`
     );
     applied.push(defaultValue.literal === null ? 'default value removed' : `default value set to ${args.default_value}`);
+  }
+
+  if (hierarchyDefault !== undefined) {
+    const re = /<Qry:defaultValues\b[^>]*?(\/>|>[\s\S]*?<\/Qry:defaultValues>)/;
+    if (!re.test(main)) throw new Error('Document has no <Qry:defaultValues> element.');
+    const iobj = mainOpen.match(/\binfoObject="([^"]*)"/)?.[1] ?? '';
+    main = main.replace(re, () => `<Qry:defaultValues>${hierarchyDefaultXml(iobj, hierarchyDefault)}</Qry:defaultValues>`);
+    // The backend fills the legacy default of a node itself; for a hierarchy it has to be given.
+    const selection = /<Qry:defaultSelection\b[^>]*?(\/>|>[\s\S]*?<\/Qry:defaultSelection>)/;
+    const isHierarchy = hierarchyDefault?.kind === 'hierarchy' || /<Qry:type>Hierarchy<\/Qry:type>/.test(main);
+    if (isHierarchy) {
+      const name = hierarchyDefault ? escapeXml(hierarchyDefault.hierarchy) : '';
+      const nameEl = /<Qry:hierarchyName\b[^>]*?(\/>|>[\s\S]*?<\/Qry:hierarchyName>)/;
+      if (nameEl.test(main)) main = main.replace(nameEl, name ? `<Qry:hierarchyName>${name}</Qry:hierarchyName>` : '<Qry:hierarchyName/>');
+      if (selection.test(main)) {
+        main = main.replace(selection, name ? `<Qry:defaultSelection operator="Equal" exclude="false" fromValue="${name}"/>` : '<Qry:defaultSelection/>');
+      }
+    } else if (!hierarchyDefault && selection.test(main)) {
+      main = main.replace(selection, '<Qry:defaultSelection/>');
+    }
+    applied.push(
+      !hierarchyDefault
+        ? 'default removed'
+        : hierarchyDefault.kind === 'hierarchy'
+          ? `default hierarchy set to ${hierarchyDefault.hierarchy}`
+          : `default node set to ${hierarchyDefault.node} of hierarchy ${hierarchyDefault.hierarchy}`,
+    );
+  }
+
+  if (args.default_values !== undefined) {
+    const re = /<Qry:defaultValues\b[^>]*?(\/>|>[\s\S]*?<\/Qry:defaultValues>)/;
+    if (!re.test(main)) throw new Error('Document has no <Qry:defaultValues> element.');
+    const iobj = mainOpen.match(/\binfoObject="([^"]*)"/)?.[1] ?? '';
+    const values = args.default_values ?? [];
+    main = main.replace(re, () => `<Qry:defaultValues>${characteristicDefaultXml(iobj, values)}</Qry:defaultValues>`);
+    applied.push(values.length === 0 ? 'default values removed' : `default values set (${values.length})`);
   }
 
   if (args.description !== undefined) {
@@ -2095,12 +2771,15 @@ export async function bwUpdateVariable(client: BwClient, args: UpdateVariableArg
     args.represents === undefined &&
     args.processing_type === undefined &&
     args.default_value === undefined &&
+    args.default_values === undefined &&
+    args.default_hierarchy === undefined &&
+    args.default_node === undefined &&
     args.currency === undefined &&
     args.unit === undefined
   ) {
     throw new Error(
       'Nothing to do: pass description, ready_for_input, input_type, represents, processing_type, ' +
-        'default_value, currency and/or unit.'
+        'default_value, default_values, default_hierarchy, default_node, currency and/or unit.'
     );
   }
 
@@ -2111,12 +2790,24 @@ export async function bwUpdateVariable(client: BwClient, args: UpdateVariableArg
       ? undefined
       : { literal: args.default_value === null ? null : await formulaDefaultLiteral(client, args.default_value) };
 
+  let hierarchyDefault: PreparedHierarchyDefault | null | undefined;
+  if (args.default_hierarchy !== undefined || args.default_node !== undefined) {
+    const current = (await client.get(`/sap/bw/modeling/variable/${bwSeg(nameUpper.toLowerCase())}/a`, variableAccept())).body;
+    const main = current.slice(Math.max(0, current.indexOf('<Qry:mainComponent')));
+    hierarchyDefault = await prepareHierarchyDefault(
+      client,
+      main.match(/^<Qry:mainComponent\b[^>]*?\binfoObject="([^"]*)"/)?.[1] ?? '',
+      main.match(/<Qry:type>(CharacteristicValue|HierarchyNodes|Hierarchy|Formula|Text)<\/Qry:type>/)?.[1] ?? '',
+      args,
+    );
+  }
+
   const { messages, document } = await withElementDocument(
     client,
     'variable',
     nameUpper,
     (doc) => {
-      const result = applyVariableChanges(doc, args, defaultValue);
+      const result = applyVariableChanges(doc, args, defaultValue, hierarchyDefault);
       applied.push(...result.applied);
       return result.document;
     },
@@ -2125,6 +2816,8 @@ export async function bwUpdateVariable(client: BwClient, args: UpdateVariableArg
 
   const elemUid = document.match(/<Qry:mainComponent\b[^>]*?\bid="([^"]+)"/)?.[1];
   const recorded = args.transport_request && elemUid ? await recordedIn(client, elemUid) : undefined;
+  const storedDefaults =
+    args.default_values && args.default_values.length > 0 ? await defaultValuesReadBack(client, nameUpper, args.default_values) : {};
 
   return JSON.stringify(
     {
@@ -2133,6 +2826,7 @@ export async function bwUpdateVariable(client: BwClient, args: UpdateVariableArg
       technical_name: nameUpper,
       ...(elemUid ? { uid: elemUid } : {}),
       applied_operations: applied,
+      ...storedDefaults,
       ...(args.transport_request ? { transport_request: args.transport_request.toUpperCase() } : {}),
       ...(recorded ? { recorded_in: recorded } : {}),
       consistency_messages: messages,

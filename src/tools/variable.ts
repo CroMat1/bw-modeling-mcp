@@ -1,5 +1,6 @@
 import { BwClient, createClientFromEnv, bwSeg, lockSessionHeader, resolveMasterSystem } from '../bw-client.js';
 import { resolveLogonUser } from './logon_user.js';
+import { readAttributes } from './query_characteristic.js';
 import { queryTable } from './metadata_sql.js';
 import {
   QUERY_ACCEPT_LIST,
@@ -35,6 +36,12 @@ export interface CreateVariableArgs {
   dimension?: FormulaDimension;
   /** Formula variables only: the value proposed on the variable screen. */
   default_value?: number;
+  /** Characteristic value variables: the values proposed on the variable screen. */
+  default_values?: VariableDefaultValue[];
+  /** Hierarchy variables: the hierarchy proposed on the variable screen. */
+  default_hierarchy?: string;
+  /** Hierarchy node variables: the node proposed on the variable screen. */
+  default_node?: VariableDefaultNode;
   /** Formula variables of dimension Amount or Price: the currency key. */
   currency?: string;
   /** Formula variables of dimension Quantity or Price: the unit of measure. */
@@ -49,6 +56,8 @@ export interface CreateVariableArgs {
   offset_length?: number;
   /** Text variables by replacement path: a characteristic variable on the same characteristic to read the value from. */
   replacement_variable?: string;
+  /** Formula variables by replacement path: the attribute of the characteristic the number is read from; the key when left out. */
+  replacement_attribute?: string;
   master_language?: string;
   package?: string;
   transport?: string;
@@ -154,6 +163,222 @@ export async function formulaDefaultLiteral(client: BwClient, value: number): Pr
   return formatDecimal(value, separator);
 }
 
+/** One default value of a characteristic value variable. */
+export interface VariableDefaultValue {
+  value: string;
+  /** Upper bound; makes the entry an interval. */
+  high?: string;
+  /** Comparison for a single value of a selection option; an interval is always Between. */
+  operator?: (typeof DEFAULT_VALUE_OPERATORS)[number];
+  /** Selection option only: exclude the value or interval. */
+  exclude?: boolean;
+}
+
+export const DEFAULT_VALUE_OPERATORS = ['Equal', 'GreaterEqual', 'GreaterThan', 'LessEqual', 'LessThan'] as const;
+export type VariableRepresents = 'Interval' | 'SingleValue' | 'SeveralSingleValues' | 'SelectionOption';
+
+/**
+ * The default values a variable can hold follow what it represents: one value, one interval,
+ * several values, or any mix of values, comparisons, intervals and exclusions.
+ */
+export function checkDefaultValues(represents: string, values: VariableDefaultValue[]): void {
+  if (!Array.isArray(values)) throw new Error('default_values must be a list.');
+  const seen = new Set<string>();
+  values.forEach((v, i) => {
+    const where = `default_values, entry ${i + 1}`;
+    if (v === null || typeof v !== 'object' || v.value === undefined || String(v.value) === '') {
+      throw new Error(`${where}: value is required.`);
+    }
+    const isInterval = v.high !== undefined && String(v.high) !== '';
+    if (v.operator !== undefined && !(DEFAULT_VALUE_OPERATORS as readonly string[]).includes(v.operator)) {
+      throw new Error(`${where}: operator '${v.operator}' is not valid; use one of ${DEFAULT_VALUE_OPERATORS.join(', ')}.`);
+    }
+    if (isInterval && v.operator !== undefined) throw new Error(`${where}: an interval takes no operator.`);
+    const plain = !isInterval && (v.operator ?? 'Equal') === 'Equal' && !v.exclude;
+    if (represents === 'Interval') {
+      if (!isInterval || v.exclude) throw new Error(`${where}: a variable representing an interval takes one interval (value and high).`);
+    } else if (represents !== 'SelectionOption' && !plain) {
+      throw new Error(`${where}: a variable representing ${represents === 'SingleValue' ? 'a single value' : 'several single values'} takes plain values; intervals, operators and exclusions need a selection option.`);
+    }
+    const key = `${v.exclude ? '!' : ''}${v.operator ?? ''}|${v.value}|${v.high ?? ''}`;
+    if (seen.has(key)) throw new Error(`${where}: '${v.value}' is listed twice.`);
+    seen.add(key);
+  });
+  if (values.length > 1 && (represents === 'SingleValue' || represents === 'Interval')) {
+    throw new Error(`default_values: a variable representing ${represents === 'SingleValue' ? 'a single value' : 'an interval'} takes one entry, not ${values.length}.`);
+  }
+}
+
+/** The defaultValues selection of a characteristic value variable. */
+export function characteristicDefaultXml(iobjName: string, values: VariableDefaultValue[]): string {
+  if (values.length === 0) return defaultSelectionXml(iobjName);
+  const bound = (tag: string, value: string) => {
+    const v = escapeXml(String(value));
+    return `<Qry:${tag} internalValue="${v}"><Qry:type>Value</Qry:type><Qry:value>${v}</Qry:value></Qry:${tag}>`;
+  };
+  const tokens = values.map((v) => {
+    const isInterval = v.high !== undefined && String(v.high) !== '';
+    return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter"${v.exclude ? ' exclude="true"' : ''} operator="${isInterval ? 'Between' : v.operator ?? 'Equal'}">` +
+      bound('fromValue', v.value) +
+      (isInterval ? bound('toValue', v.high!) : '') +
+      `</Qry:tokens>`;
+  }).join('');
+  return `<Qry:selections infoObject="${iobjName}" paramSelectionType="Default" usageType="asFilter">${tokens}</Qry:selections>`;
+}
+
+/** The node a hierarchy node variable proposes. */
+export interface VariableDefaultNode {
+  hierarchy: string;
+  node: string;
+  /** Which node is meant where a text node and a characteristic value share the name. */
+  node_type?: 'text' | 'value';
+}
+
+export type PreparedHierarchyDefault =
+  | { kind: 'hierarchy'; hierarchy: string }
+  | { kind: 'node'; hierarchy: string; node: string; text: string; nodeInfoObject: string };
+
+const TEXT_NODE_INFOOBJECT = '0HIER_NODE';
+
+/**
+ * Check the default of a hierarchy or hierarchy node variable against the hierarchies of its
+ * characteristic. The backend stores any name and reports the variable as consistent, so a
+ * hierarchy or node that does not exist is refused here. Returns null to remove the default
+ * and undefined when the arguments leave it alone.
+ */
+export async function prepareHierarchyDefault(
+  client: BwClient,
+  characteristic: string,
+  variableType: string,
+  args: { default_hierarchy?: string | null; default_node?: VariableDefaultNode | null },
+): Promise<PreparedHierarchyDefault | null | undefined> {
+  if (args.default_hierarchy === undefined && args.default_node === undefined) return undefined;
+  if (args.default_hierarchy !== undefined && variableType !== 'Hierarchy') {
+    throw new Error('default_hierarchy applies to hierarchy variables (variable_type "Hierarchy"). A hierarchy node variable takes default_node, with the hierarchy of the node in it.');
+  }
+  if (args.default_node !== undefined && variableType !== 'HierarchyNodes') {
+    throw new Error('default_node applies to hierarchy node variables (variable_type "HierarchyNodes").');
+  }
+  const hierarchyApi = await import('./hierarchy.js');
+  // The hierarchies are read through an interface a classic release does not have, and the
+  // default cannot be checked without it.
+  const reading = async <T>(read: () => Promise<T>): Promise<T> =>
+    read().catch((err: Error) => {
+      if (!/HTTP 404/.test(err.message)) throw err;
+      throw new Error('A default hierarchy or node cannot be set on this release: its hierarchies cannot be read to check the default against.');
+    });
+  const listHierarchies = (cha: string) => reading(() => hierarchyApi.listHierarchies(client, cha));
+  const hierarchyNodesByName = (cha: string, name: string) => reading(() => hierarchyApi.hierarchyNodesByName(client, cha, name));
+  if (variableType === 'Hierarchy') {
+    if (!args.default_hierarchy) return null;
+    const wanted = args.default_hierarchy.trim().toUpperCase();
+    const names = [...new Set((await listHierarchies(characteristic)).map((h) => h.hienm.toUpperCase()))];
+    if (!names.includes(wanted)) {
+      throw new Error(`Characteristic ${characteristic} has no hierarchy named ${wanted}.` + (names.length ? ` It has: ${names.join(', ')}.` : ' It has no hierarchy.'));
+    }
+    return { kind: 'hierarchy', hierarchy: wanted };
+  }
+  const spec = args.default_node;
+  if (!spec) return null;
+  if (!spec.hierarchy || !spec.node) throw new Error('default_node needs hierarchy and node.');
+  const hierarchy = spec.hierarchy.trim().toUpperCase();
+  const nodes = await hierarchyNodesByName(characteristic, hierarchy);
+  if (!nodes) throw new Error(`Characteristic ${characteristic} has no hierarchy named ${hierarchy}.`);
+  const row = nodes.get(spec.node) ?? nodes.get(spec.node.toUpperCase());
+  if (!row) throw new Error(`Hierarchy ${hierarchy} of ${characteristic} has no node '${spec.node}'.`);
+  const isText = row.IOBJNM === TEXT_NODE_INFOOBJECT;
+  if (spec.node_type && (spec.node_type === 'text') !== isText) {
+    throw new Error(`'${row.NODENAME}' is a ${isText ? 'text node' : 'characteristic value'} in hierarchy ${hierarchy}, not a ${spec.node_type === 'text' ? 'text node' : 'characteristic value'}.`);
+  }
+  return { kind: 'node', hierarchy, node: row.NODENAME, text: row.NODEDESCRIPTION ?? '', nodeInfoObject: row.IOBJNM || characteristic };
+}
+
+/** The defaultValues selection that proposes a hierarchy or a hierarchy node. */
+export function hierarchyDefaultXml(iobjName: string, prepared: PreparedHierarchyDefault | null): string {
+  if (!prepared) return defaultSelectionXml(iobjName);
+  const h = escapeXml(prepared.hierarchy);
+  const token =
+    prepared.kind === 'hierarchy'
+      ? `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="nodes" hierarchyName="${h}" hierarchyNameFlag="Constant" operator="Equal">` +
+        `<Qry:fromValue><Qry:type>Constant</Qry:type><Qry:value>${h}</Qry:value></Qry:fromValue></Qry:tokens>`
+      : `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="nodes" fromValueDesc="${escapeXml(prepared.text)}" hierarchyName="${h}" hierarchyNameFlag="Value" operator="Equal">` +
+        `<Qry:fromValue><Qry:type>Value</Qry:type><Qry:value>${escapeXml(prepared.node)}</Qry:value></Qry:fromValue>` +
+        `<Qry:toValue><Qry:type>InfoObject</Qry:type><Qry:value>${escapeXml(prepared.nodeInfoObject)}</Qry:value></Qry:toValue></Qry:tokens>`;
+  return `<Qry:selections infoObject="${iobjName}" paramSelectionType="Default" usageType="asFilter">${token}</Qry:selections>`;
+}
+
+/** The default hierarchy or node a variable document carries, in the shape the arguments take. */
+export function parseHierarchyDefault(body: string): { default_hierarchy?: string; default_node?: VariableDefaultNode & { description?: string } } {
+  const block = body.match(/<Qry:defaultValues>([\s\S]*?)<\/Qry:defaultValues>/)?.[1] ?? '';
+  const token = block.match(/<Qry:tokens\b([^>]*)>([\s\S]*?)<\/Qry:tokens>/);
+  if (!token || !/\bselectionType="nodes"/.test(token[1])) return {};
+  const hierarchy = token[1].match(/\bhierarchyName="([^"]*)"/)?.[1] ?? '';
+  const valueOf = (tag: string) => token[2].match(new RegExp(`<Qry:${tag}\\b[^>]*>[\\s\\S]*?</Qry:${tag}>`))?.[0];
+  const from = valueOf('fromValue') ?? '';
+  const node = from.match(/<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '';
+  if (/<Qry:type>Constant<\/Qry:type>/.test(from)) return { default_hierarchy: node || hierarchy };
+  const kind = (valueOf('toValue') ?? '').match(/<Qry:value>([^<]*)<\/Qry:value>/)?.[1];
+  const description = token[1].match(/\bfromValueDesc="([^"]*)"/)?.[1];
+  return {
+    default_node: {
+      hierarchy,
+      node,
+      node_type: kind === TEXT_NODE_INFOOBJECT ? 'text' : 'value',
+      ...(description ? { description } : {}),
+    },
+  };
+}
+
+/** The default values a variable document carries, in the shape default_values takes. */
+export function parseDefaultValues(body: string): VariableDefaultValue[] {
+  const block = body.match(/<Qry:defaultValues>([\s\S]*?)<\/Qry:defaultValues>/)?.[1] ?? '';
+  const out: VariableDefaultValue[] = [];
+  for (const m of block.matchAll(/<Qry:tokens\b([^>]*)>([\s\S]*?)<\/Qry:tokens>/g)) {
+    const valueOf = (tag: string) => m[2].match(new RegExp(`<Qry:${tag}\\b[^>]*>[\\s\\S]*?<Qry:value>([^<]*)</Qry:value>`))?.[1];
+    const value = valueOf('fromValue');
+    if (value === undefined) continue;
+    const high = valueOf('toValue');
+    const operator = m[1].match(/\boperator="([^"]*)"/)?.[1] ?? 'Equal';
+    const unescape = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    out.push({
+      value: unescape(value),
+      ...(high !== undefined && high !== '' ? { high: unescape(high) } : {}),
+      ...(operator !== 'Equal' && operator !== 'Between' ? { operator: operator as VariableDefaultValue['operator'] } : {}),
+      ...(/\bexclude="true"/.test(m[1]) ? { exclude: true } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * What the backend made of the default values just written. It reads a value in the format the
+ * characteristic is displayed in and stores one it cannot read as something else, without a
+ * message, so the stored values are compared with the ones asked for.
+ */
+export async function defaultValuesReadBack(
+  client: BwClient,
+  variableName: string,
+  requested: VariableDefaultValue[],
+): Promise<{ default_values_stored?: VariableDefaultValue[]; default_values_note?: string }> {
+  let stored: VariableDefaultValue[];
+  try {
+    const path = `/sap/bw/modeling/variable/${bwSeg(variableName.toLowerCase())}/a?forceCacheUpdate=true`;
+    stored = parseDefaultValues((await client.get(path, variableAccept())).body);
+  } catch {
+    return { default_values_note: 'The default values could not be read back; check them with bw_get_variable.' };
+  }
+  const shape = (values: VariableDefaultValue[]) =>
+    JSON.stringify(values.map((v) => [String(v.value), v.high !== undefined && String(v.high) !== '' ? String(v.high) : '', v.operator ?? 'Equal', Boolean(v.exclude)]));
+  if (shape(stored) === shape(requested)) return {};
+  return {
+    default_values_stored: stored,
+    default_values_note:
+      'The backend stored other default values than the ones passed. It reads a value in the format the ' +
+      'characteristic is displayed in (a calendar month as 01.2024, not 202401) and replaces a value it ' +
+      'cannot read, with "#" for example, without a message.',
+  };
+}
+
 export function defaultSelectionXml(iobjName: string, value?: string): string {
   if (value === undefined) {
     return `<Qry:selections infoObject="${iobjName}" paramSelectionType="Default" usageType="asFilter"/>`;
@@ -193,7 +418,10 @@ export function checkUnitCurrency(dimension: string, currency?: string, unit?: s
   }
 }
 
+/** The key of the characteristic, its reference value and its sign reversal: selectable like attributes. */
+const SPECIAL_REPLACEMENT_ATTRIBUTES = ['1ATTRKEY', '1ATTRREF', '0SIGNCH'];
 const FORMULA_FIELDS = ['dimension', 'default_value', 'currency', 'unit'] as const;
+const CHARACTERISTIC_FIELDS = ['default_values'] as const;
 const TEXT_FIELDS = ['replacement_type', 'replacement_interval', 'offset_start', 'offset_length', 'replacement_variable'] as const;
 
 function refuseFields(args: CreateVariableArgs, fields: readonly (keyof CreateVariableArgs)[], owner: string): void {
@@ -205,7 +433,43 @@ function refuseFields(args: CreateVariableArgs, fields: readonly (keyof CreateVa
 function validateCharacteristicArgs(args: CreateVariableArgs): void {
   if (!args.iobj_name) throw new Error('iobj_name is required for a characteristic variable.');
   refuseFields(args, FORMULA_FIELDS, 'formula variables only (variable_type "Formula")');
-  refuseFields(args, TEXT_FIELDS, 'text variables only (variable_type "Text")');
+  if (replacesFromVariable(args)) {
+    if (args.represents && args.represents !== 'SingleValue') {
+      throw new Error('A variable replaced from another variable always represents a single value.');
+    }
+    if (args.ready_for_input) throw new Error('A variable replaced from another variable cannot be ready for input.');
+    if (args.default_values && args.default_values.length > 0) {
+      throw new Error('A variable replaced from another variable takes no default values.');
+    }
+    checkReplacementFields(args);
+  } else {
+    refuseFields(args, TEXT_FIELDS, 'text variables, and characteristic value variables replaced from a variable (processing_type "ReplacementPath" with replacement_variable)');
+  }
+  if (args.default_values !== undefined) {
+    if ((args.variable_type ?? 'CharacteristicValue') !== 'CharacteristicValue') {
+      throw new Error('default_values applies to characteristic value variables; a hierarchy variable takes default_hierarchy, a hierarchy node variable default_node.');
+    }
+    checkDefaultValues(args.represents ?? 'Interval', args.default_values);
+  }
+}
+
+/** A characteristic value variable that takes its value from another variable. */
+function replacesFromVariable(args: CreateVariableArgs): boolean {
+  return (args.variable_type ?? 'CharacteristicValue') === 'CharacteristicValue' &&
+    args.processing_type === 'ReplacementPath' && Boolean(args.replacement_variable);
+}
+
+function checkReplacementFields(args: CreateVariableArgs): void {
+  if (args.replacement_type && !(TEXT_REPLACEMENT_TYPES as readonly string[]).includes(args.replacement_type)) {
+    throw new Error(`replacement_type must be one of ${TEXT_REPLACEMENT_TYPES.join(', ')}.`);
+  }
+  if (args.replacement_interval && !(TEXT_REPLACEMENT_INTERVALS as readonly string[]).includes(args.replacement_interval)) {
+    throw new Error(`replacement_interval must be one of ${TEXT_REPLACEMENT_INTERVALS.join(', ')}.`);
+  }
+  for (const field of ['offset_start', 'offset_length'] as const) {
+    const v = args[field];
+    if (v !== undefined && (!Number.isInteger(v) || v < 0 || v > 9999)) throw new Error(`${field} must be a whole number from 0 to 9999.`);
+  }
 }
 
 /** The processing type of a text variable: by replacement path when it names a characteristic. */
@@ -215,6 +479,7 @@ export function textProcType(args: CreateVariableArgs): string {
 
 export function validateTextArgs(args: CreateVariableArgs): void {
   refuseFields(args, FORMULA_FIELDS, 'formula variables only (variable_type "Formula")');
+  refuseFields(args, CHARACTERISTIC_FIELDS, 'characteristic value variables only');
   const procType = textProcType(args);
   if (procType !== 'ReplacementPath' && procType !== 'CustomerExit' && procType !== 'UserEntry') {
     throw new Error(`A text variable is filled by "ReplacementPath", "CustomerExit" or "UserEntry", not "${procType}".`);
@@ -226,16 +491,7 @@ export function validateTextArgs(args: CreateVariableArgs): void {
     if (!args.iobj_name) throw new Error('A text variable by replacement path needs iobj_name: the characteristic whose value it shows.');
     // Saved as consistent, but the query generator then refuses every query using it.
     if (args.ready_for_input) throw new Error('A text variable by replacement path cannot be ready for input.');
-    if (args.replacement_type && !(TEXT_REPLACEMENT_TYPES as readonly string[]).includes(args.replacement_type)) {
-      throw new Error(`replacement_type must be one of ${TEXT_REPLACEMENT_TYPES.join(', ')}.`);
-    }
-    if (args.replacement_interval && !(TEXT_REPLACEMENT_INTERVALS as readonly string[]).includes(args.replacement_interval)) {
-      throw new Error(`replacement_interval must be one of ${TEXT_REPLACEMENT_INTERVALS.join(', ')}.`);
-    }
-    for (const field of ['offset_start', 'offset_length'] as const) {
-      const v = args[field];
-      if (v !== undefined && (!Number.isInteger(v) || v < 0 || v > 9999)) throw new Error(`${field} must be a whole number from 0 to 9999.`);
-    }
+    checkReplacementFields(args);
   } else {
     if (args.iobj_name && args.iobj_name.toUpperCase() !== TEXT_IOBJ) {
       throw new Error(`A text variable filled by ${procType} is not defined on a characteristic: leave iobj_name out.`);
@@ -265,8 +521,11 @@ export function textReplacementPathXml(args: CreateVariableArgs, source?: Source
     ` calculateBeforeNonCum="false" interval="${args.replacement_interval ?? 'FromValue'}"${from}/>`;
 }
 
-/** The characteristic variable a text variable reads its value from; it must sit on the same characteristic. */
-async function resolveSourceVariable(client: BwClient, name: string, iobjName: string): Promise<SourceVariable> {
+/**
+ * The characteristic variable another variable reads its value from. For a text variable it
+ * must sit on the same characteristic; a characteristic value variable can read from any.
+ */
+async function resolveSourceVariable(client: BwClient, name: string, iobjName?: string): Promise<SourceVariable> {
   const nameUpper = name.toUpperCase();
   const exist = await client.rawGet(
     `/sap/bw/modeling/queryint?action=compexist&compid=${name.toLowerCase()}&type=VAR`,
@@ -280,9 +539,9 @@ async function resolveSourceVariable(client: BwClient, name: string, iobjName: s
   const type = body.match(/<Qry:type>([^<]*)<\/Qry:type>\s*<Qry:procType>/)?.[1] ?? '';
   if (!id) throw new Error(`Variable '${nameUpper}' has no id.`);
   if (type && type !== 'CharacteristicValue') {
-    throw new Error(`Variable '${nameUpper}' is a ${type} variable; a text variable reads its value from a characteristic value variable.`);
+    throw new Error(`Variable '${nameUpper}' is a ${type} variable; the value is read from a characteristic value variable.`);
   }
-  if (iobj.toUpperCase() !== iobjName) {
+  if (iobjName !== undefined && iobj.toUpperCase() !== iobjName) {
     throw new Error(`Variable '${nameUpper}' is on ${iobj || 'no characteristic'}, not on ${iobjName}.`);
   }
   const description = body.match(/<Qry:description\b[^>]*\bvalue="([^"]*)"/)?.[1] ?? '';
@@ -290,12 +549,23 @@ async function resolveSourceVariable(client: BwClient, name: string, iobjName: s
 }
 
 function validateFormulaArgs(args: CreateVariableArgs): void {
-  if (args.iobj_name && args.iobj_name.toUpperCase() !== FORMULA_IOBJ) {
-    throw new Error(`A formula variable is not defined on a characteristic: leave iobj_name out (it is always ${FORMULA_IOBJ}).`);
-  }
   const procType = args.processing_type ?? 'UserEntry';
-  if (procType !== 'UserEntry' && procType !== 'CustomerExit') {
-    throw new Error(`A formula variable is filled by "UserEntry" or "CustomerExit", not "${procType}".`);
+  if (procType === 'ReplacementPath') {
+    if (!args.iobj_name || args.iobj_name.toUpperCase() === FORMULA_IOBJ) {
+      throw new Error('A formula variable by replacement path reads its number from a characteristic: pass it as iobj_name.');
+    }
+    if (args.ready_for_input) throw new Error('A formula variable by replacement path cannot be ready for input.');
+    if (args.default_value !== undefined) throw new Error('A formula variable by replacement path takes no default_value.');
+    refuseFields(args, ['replacement_type', 'replacement_variable'], 'text and characteristic value variables; a formula variable names the source with replacement_attribute');
+    checkReplacementFields(args);
+  } else {
+    if (args.iobj_name && args.iobj_name.toUpperCase() !== FORMULA_IOBJ) {
+      throw new Error(`A formula variable is defined on a characteristic only by replacement path: leave iobj_name out (it is then ${FORMULA_IOBJ}).`);
+    }
+    if (procType !== 'UserEntry' && procType !== 'CustomerExit') {
+      throw new Error(`A formula variable is filled by "UserEntry", "CustomerExit" or "ReplacementPath", not "${procType}".`);
+    }
+    refuseFields(args, [...TEXT_FIELDS, 'replacement_attribute'], 'variables by replacement path');
   }
   if (args.represents && args.represents !== 'SingleValue') {
     throw new Error('A formula variable always represents a single value.');
@@ -376,35 +646,59 @@ export async function bwCreateVariable(
   else if (isText) validateTextArgs(args);
   else validateCharacteristicArgs(args);
   const procType = isText ? textProcType(args) : args.processing_type ?? 'UserEntry';
-  const iobjName = isFormula
+  const formulaPath = isFormula && procType === 'ReplacementPath';
+  const iobjName = isFormula && !formulaPath
     ? FORMULA_IOBJ
     : isText && procType !== 'ReplacementPath'
       ? TEXT_IOBJ
       : args.iobj_name!.toUpperCase();
   const pkg = args.package ?? args.development_class ?? '$TMP';
   const transport = args.transport?.toUpperCase();
-  const readyForInput = args.ready_for_input ?? (isText ? procType === 'UserEntry' : true);
+  const fromVariable = !isFormula && !isText && replacesFromVariable(args);
+  const readyForInput = args.ready_for_input ?? (isText ? procType === 'UserEntry' : !fromVariable && !formulaPath);
   const reusable = args.reusable ?? true;
-  const represents = isFormula || isText ? 'SingleValue' : args.represents ?? 'Interval';
+  const represents = isFormula || isText || fromVariable ? 'SingleValue' : args.represents ?? 'Interval';
   const inputType = args.input_type ?? 'Optional';
   const dimension = isFormula ? args.dimension ?? 'Number' : 'Blank';
+  if ((isFormula || isText) && (args.default_hierarchy !== undefined || args.default_node !== undefined)) {
+    throw new Error('default_hierarchy and default_node apply to hierarchy and hierarchy node variables.');
+  }
+  const hierarchyDefault = isFormula || isText ? undefined : await prepareHierarchyDefault(client, iobjName, variableType, args);
   // Formula variables carry the hint Eclipse writes (Constant / 5) and attribute 1ATTRKEY; with
   // the characteristic-style hint value 1FORMULA the variable saves as consistent, but every
   // query computing with it fails with "DEFAULTHINT: value 1FORMULA not supported".
-  const constantHint = isFormula || (isText && procType !== 'ReplacementPath');
+  const constantHint = (isFormula && !formulaPath) || (isText && procType !== 'ReplacementPath');
   const hintType = constantHint ? 'Constant' : 'InfoObject';
   const hintValue = constantHint ? '5' : iobjName;
-  const attributeAttr = isFormula ? ' attribute="1ATTRKEY"' : '';
+  if (formulaPath && args.replacement_attribute) {
+    const attribute = args.replacement_attribute.toUpperCase();
+    const known = SPECIAL_REPLACEMENT_ATTRIBUTES.includes(attribute) ? undefined : await readAttributes(client, iobjName);
+    if (known && !known.has(attribute)) {
+      throw new Error(
+        `'${attribute}' is not an attribute of ${iobjName}. Attributes: ${[...known.keys()].join(', ') || '(none)'}. ` +
+          'Leave replacement_attribute out to read the key of the characteristic.'
+      );
+    }
+  }
+  const attributeAttr = isFormula
+    ? ` attribute="${escapeXml(formulaPath && args.replacement_attribute ? args.replacement_attribute.toUpperCase() : '1ATTRKEY')}"`
+    : '';
   const defaultLiteral =
     isFormula && args.default_value !== undefined
       ? await formulaDefaultLiteral(client, args.default_value)
       : undefined;
   // Only the current-member variant is supported; it needs no donor object.
   const sourceVariable =
-    isText && args.replacement_variable ? await resolveSourceVariable(client, args.replacement_variable, iobjName) : undefined;
+    isText && args.replacement_variable
+      ? await resolveSourceVariable(client, args.replacement_variable, iobjName)
+      : fromVariable
+        ? await resolveSourceVariable(client, args.replacement_variable!)
+        : undefined;
   const replacementPathXml =
-    isText && procType === 'ReplacementPath'
+    (isText && procType === 'ReplacementPath') || fromVariable
       ? textReplacementPathXml(args, sourceVariable)
+      : formulaPath
+      ? textReplacementPathXml({ ...args, replacement_type: 'Attribute' as never })
       : procType === 'ReplacementPath'
       ? '<Qry:replacementPath type="CurrentMember" asBoolean="false" offsetStart="0000"' +
         ' offsetLength="0000" calculateBeforeNonCum="false"/>'
@@ -489,7 +783,7 @@ export async function bwCreateVariable(
       <adtcore:packageRef adtcore:packageName="${escapeXml(pkg)}" adtcore:type="VAR"/>
     </Qry:entityProperties>
     <Qry:defaultValues>
-      ${defaultSelectionXml(iobjName, defaultLiteral)}
+      ${args.default_values && !isFormula && !isText ? characteristicDefaultXml(iobjName, args.default_values) : defaultSelectionXml(iobjName, defaultLiteral)}
     </Qry:defaultValues>
     ${isFormula ? unitCurrencyXml(args.currency, args.unit) : ''}
     ${replacementPathXml}
@@ -529,6 +823,23 @@ export async function bwCreateVariable(
     }
   }
 
+  const storedDefaults =
+    args.default_values && args.default_values.length > 0 && !isFormula && !isText
+      ? await defaultValuesReadBack(client, nameUpper, args.default_values)
+      : {};
+
+  // The hierarchy or node proposed is written with a save of its own: it also sets the
+  // hierarchy of the variable, which the creation does not take.
+  if (hierarchyDefault) {
+    const { bwUpdateVariable } = await import('./elem_write.js');
+    await bwUpdateVariable(createClientFromEnv(), {
+      variable_name: nameUpper,
+      default_hierarchy: args.default_hierarchy,
+      default_node: args.default_node,
+      transport_request: args.transport,
+    });
+  }
+
   return JSON.stringify(
     {
       success: true,
@@ -541,9 +852,21 @@ export async function bwCreateVariable(
       variable_type: variableType,
       ...(isFormula ? { dimension } : {}),
       ...(defaultLiteral !== undefined ? { default_value: args.default_value } : {}),
+      ...(args.default_values && args.default_values.length > 0 ? { default_values: args.default_values } : {}),
+      ...storedDefaults,
+      ...(hierarchyDefault?.kind === 'hierarchy' ? { default_hierarchy: hierarchyDefault.hierarchy } : {}),
+      ...(hierarchyDefault?.kind === 'node' ? { default_node: { hierarchy: hierarchyDefault.hierarchy, node: hierarchyDefault.node } } : {}),
       ...(isFormula && args.currency ? { currency: args.currency.toUpperCase() } : {}),
       ...(isFormula && args.unit ? { unit: args.unit.toUpperCase() } : {}),
-      ...(isText && procType === 'ReplacementPath'
+      ...(formulaPath
+        ? {
+            replacement_attribute: args.replacement_attribute?.toUpperCase() ?? '1ATTRKEY',
+            replacement_interval: args.replacement_interval ?? 'FromValue',
+            offset_start: args.offset_start ?? 0,
+            offset_length: args.offset_length ?? 0,
+          }
+        : {}),
+      ...((isText && procType === 'ReplacementPath') || fromVariable
         ? {
             replacement_type: args.replacement_type ?? 'Key',
             replacement_interval: args.replacement_interval ?? 'FromValue',

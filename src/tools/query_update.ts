@@ -1,6 +1,15 @@
+import { type ReusableFilter, readReusableFilter, removeReusableFilter, useReusableFilter, extractFixedFilter, buildExtractedSelections } from './query_reusable_filter.js';
+import { reconcilePriorities } from './query_priorities.js';
+import { dropOrphanedSubComponents, orphanNote } from './query_cleanup.js';
+import {
+  applyRuntimeProperties, fetchRuntimeRules, listRuntimeOptions, readRuntimeAttributes, writeRuntimeAttributes,
+  type RuntimePropertyInput, type RuntimeRule,
+} from './query_runtime.js';
+import { conversionElement, conversionKey, conversionVariableIds, dropUnusedConversionVariables, prepareConversions, type MemberConversion } from './query_conversion.js';
 import { BwClient, createClientFromEnv, bwSeg, lockSessionHeader } from '../bw-client.js';
 import { QUERY_ACCEPT_LIST, queryAccept, queryWriteMediaType, variableAccept, ckfAccept, rkfAccept, structureAccept } from './query.js';
 import { TEXT_NODE } from './hierarchy.js';
+import { linkedComponentsNote } from './query_check.js';
 
 /**
  * Query update tools (bw_update_query_layout, bw_update_query_filter).
@@ -127,7 +136,7 @@ export function allocateVirtualId(doc: string): string {
  * document-wide match would corrupt the variable definition instead of the query
  * filter. Handles both the expanded and the self-closing filter form.
  */
-function locateFilterRegion(doc: string, what: string): { start: number; end: number } {
+export function locateFilterRegion(doc: string, what: string): { start: number; end: number } {
   const mainIdx = doc.indexOf('<Qry:mainComponent');
   if (mainIdx < 0) {
     throw new Error(`Could not locate '<Qry:mainComponent' in the query document (${what}).`);
@@ -144,12 +153,41 @@ function locateFilterRegion(doc: string, what: string): { start: number; end: nu
   if (doc[openTagEnd - 1] === '/') {
     return { start: filterStart, end: openTagEnd + 1 };
   }
+  // A reusable filter the query uses sits inside as a Qry:filter of its own.
   const closeTag = '</Qry:filter>';
-  const closeIdx = doc.indexOf(closeTag, openTagEnd);
-  if (closeIdx < 0) {
-    throw new Error(`Could not locate '</Qry:filter>' in the query document (${what}).`);
+  const tag = /<Qry:filter\b[^>]*?(\/?)>|<\/Qry:filter>/g;
+  tag.lastIndex = openTagEnd + 1;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = tag.exec(doc)) !== null) {
+    if (m[0] === closeTag) depth--;
+    else if (m[1] !== '/') depth++;
+    if (depth === 0) return { start: filterStart, end: m.index + closeTag.length };
   }
-  return { start: filterStart, end: closeIdx + closeTag.length };
+  throw new Error(`Could not locate '</Qry:filter>' in the query document (${what}).`);
+}
+
+/**
+ * The reusable filter a query uses: a Qry:filter element inside the query's own filter,
+ * or null. Its selections belong to the reusable filter, not to the query.
+ */
+export function locateReusableFilter(doc: string): { start: number; end: number } | null {
+  const region = locateFilterRegion(doc, 'reusable filter lookup');
+  const openTagEnd = doc.indexOf('>', region.start);
+  if (doc[openTagEnd - 1] === '/') return null;
+  const start = doc.indexOf('<Qry:filter', openTagEnd);
+  if (start < 0 || start >= region.end) return null;
+  const nestedOpenEnd = doc.indexOf('>', start);
+  if (doc[nestedOpenEnd - 1] === '/') return { start, end: nestedOpenEnd + 1 };
+  const closeTag = '</Qry:filter>';
+  return { start, end: doc.indexOf(closeTag, nestedOpenEnd) + closeTag.length };
+}
+
+/** The part of the query's filter that holds its own selections, behind a reusable filter it uses. */
+function ownSelectionsRegion(doc: string, what: string): { start: number; end: number } {
+  const region = locateFilterRegion(doc, what);
+  const reusable = locateReusableFilter(doc);
+  return reusable ? { start: reusable.end, end: region.end } : region;
 }
 
 /**
@@ -246,7 +284,7 @@ function findFilterSelection(
   doc: string,
   predicate: (openTag: string) => boolean
 ): { full: string; start: number; end: number } | null {
-  const region = locateFilterRegion(doc, 'selection lookup');
+  const region = ownSelectionsRegion(doc, 'selection lookup');
   const found = findSelectionElement(doc.slice(region.start, region.end), predicate);
   if (!found) return null;
   return { full: found.full, start: region.start + found.start, end: region.start + found.end };
@@ -257,7 +295,7 @@ function findFilterSelection(
  * leaving any selections inside embedded subComponents untouched.
  */
 function removeFilterSelectionsMatching(doc: string, predicate: (openTag: string) => boolean): string {
-  const region = locateFilterRegion(doc, 'selection removal');
+  const region = ownSelectionsRegion(doc, 'selection removal');
   const mutated = removeSelectionsMatching(doc.slice(region.start, region.end), predicate);
   return doc.slice(0, region.start) + mutated + doc.slice(region.end);
 }
@@ -550,20 +588,191 @@ export async function bindTextVariables(client: BwClient, doc: string): Promise<
   return uids.size ? bindDescriptionVariables(out, uids) : out;
 }
 
+/** The master language (ISO code) a document names for the object `objectName`. */
+export function masterLanguageOf(doc: string, objectName: string): string | undefined {
+  const want = objectName.toUpperCase();
+  for (const m of doc.matchAll(/<Qry:entityProperties\b[^>]*>/g)) {
+    if (m[0].match(/\badtCore:name="([^"]*)"/i)?.[1]?.toUpperCase() !== want) continue;
+    return m[0].match(/\badtCore:masterLanguage="([^"]+)"/i)?.[1]?.toUpperCase();
+  }
+  return undefined;
+}
+
+export interface DescriptionSlot {
+  /** Technical name or id of the element the description belongs to. */
+  owner: string;
+  /** The element carries a text of its own (`default="false"`), not a derived one. */
+  own: boolean;
+  empty: boolean;
+  /**
+   * The description of a component itself (the query, a reusable structure or key figure).
+   * BW never marks a component as having no text, so a missing one costs nothing on save.
+   */
+  component: boolean;
+}
+
+/** Every description of a document in document order. */
+export function descriptionSlots(doc: string): DescriptionSlot[] {
+  const owners = [...doc.matchAll(/<Qry:\w+\b[^<>]*\bid="([^"]+)"[^<>]*>/g)];
+  const slots: DescriptionSlot[] = [];
+  let next = 0;
+  for (const m of doc.matchAll(DESCRIPTION_RE)) {
+    while (next < owners.length && owners[next].index! < m.index!) next++;
+    const owner = owners[next - 1];
+    slots.push({
+      owner: owner?.[0].match(/\btechnicalName="([^"]+)"/)?.[1] ?? owner?.[1] ?? '(document)',
+      own: /\bdefault="false"/.test(m[1]),
+      empty: (m[1].match(/\bvalue="([^"]*)"/)?.[1] ?? '') === '',
+      component: !owner || /^<Qry:(mainComponent|subComponents)\b/.test(owner[0]),
+    });
+  }
+  return slots;
+}
+
+/**
+ * Compare the same document read in two languages. `missing` are the elements with a text of
+ * their own in the second language and none in the first, `lost` the other way round.
+ * Undefined when the two reads do not line up element by element.
+ */
+export function compareOwnTexts(first: string, second: string): { missing: string[]; lost: string[] } | undefined {
+  const a = descriptionSlots(first);
+  const b = descriptionSlots(second);
+  if (a.length !== b.length) return undefined;
+  const missing: string[] = [];
+  const lost: string[] = [];
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].component || b[i].component) continue;
+    if (a[i].own && a[i].empty && !b[i].empty) missing.push(b[i].owner);
+    if (b[i].own && b[i].empty && a[i].own && !a[i].empty) lost.push(a[i].owner);
+  }
+  return { missing, lost };
+}
+
+export interface SaveRead {
+  body: string;
+  timestamp: string;
+  /** Language (ISO code) the save has to run in when it differs from the logon language. */
+  saveLanguage?: string;
+  /** Language the document was read in, when known: `saveLanguage`, else the configured logon language. */
+  language?: string;
+  /** Message for the caller when the save runs in another language than the logon language. */
+  note?: string;
+}
+
+const listNames = (names: string[]): string =>
+  names.length > 8 ? `${names.slice(0, 8).join(', ')} and ${names.length - 8} more` : names.join(', ');
+
+/**
+ * Read a query component for a read-modify-write save.
+ *
+ * The read runs on a new session with forceCacheUpdate: a used session and the backend's buffer
+ * can miss texts written since, and the save would write the old state back.
+ *
+ * Unless multi-language editing is switched on in the backend, the document carries the texts
+ * of the logon language only, and the save rewrites exactly those. An element whose own text
+ * exists in another language only comes back as `default="false" value=""`, and saving that
+ * marks the element as having no text at all: every language then shows its technical id.
+ * So when the logon language lacks texts the master language has, the document is read and
+ * saved in the master language instead. When each of the two lacks texts the other has, no
+ * save keeps them all, and the edit is refused.
+ *
+ * A copy made by the backend has the same limit: it takes over the texts of the session
+ * language only. With `purpose` "copy" the source is read the same way and the messages speak
+ * of the copy.
+ */
+export async function readForSave(
+  path: string,
+  accept: string,
+  objectName: string,
+  purpose: 'save' | 'copy' = 'save',
+): Promise<SaveRead> {
+  const url = `${path}${path.includes('?') ? '&' : '?'}forceCacheUpdate=true`;
+  const reader = createClientFromEnv();
+  let result = await reader.get(url, accept);
+  const logon = reader.language?.toUpperCase();
+  let saveLanguage: string | undefined;
+  let note: string | undefined;
+
+  const master = masterLanguageOf(result.body, objectName);
+  if (master && master !== logon && descriptionSlots(result.body).some((s) => s.own && s.empty && !s.component)) {
+    const inMaster = await createClientFromEnv(master).get(url, accept);
+    const diff = compareOwnTexts(result.body, inMaster.body);
+    if (diff && diff.missing.length > 0) {
+      const logonName = logon ? `the logon language ${logon}` : 'the logon language';
+      if (diff.lost.length > 0) {
+        const reason = purpose === 'copy'
+          ? `cannot be copied without losing texts. A copy takes over the texts of one language only and leaves ` +
+            `every element without a text in it empty.`
+          : `cannot be saved without losing texts. A save rewrites the texts of one ` +
+            `language and marks every element without a text in it as empty.`;
+        throw new Error(
+          `${objectName.toUpperCase()} ${reason} ${diff.missing.length} element(s) have ` +
+          `a text in the master language ${master} and none in ${logonName} (${listNames(diff.missing)}); ` +
+          `${diff.lost.length} element(s) have a text in ${logonName} and none in ${master} (${listNames(diff.lost)}). ` +
+          `Connect in ${master} and give the second group a description, then repeat the ${purpose === 'copy' ? 'copy' : 'edit'}.`
+        );
+      }
+      result = inMaster;
+      saveLanguage = master;
+      note = purpose === 'copy'
+        ? `Copied in ${master}, the master language of ${objectName.toUpperCase()}: ${diff.missing.length} element(s) ` +
+          `have no text in ${logonName} (${listNames(diff.missing)}), and a copy in that language would have left ` +
+          `them without a text. The description of the copy is stored in ${master}.`
+        : `Saved in ${master}, the master language of ${objectName.toUpperCase()}: ${diff.missing.length} element(s) ` +
+          `have no text in ${logonName} (${listNames(diff.missing)}), and a save in that language would have stored ` +
+          `them as empty. Descriptions set by this call are ${master} texts.`;
+    }
+  }
+
+  const timestamp = result.headers['timestamp'];
+  if (!timestamp) {
+    throw new Error(`No timestamp header on GET ${path} — cannot do optimistic locking.`);
+  }
+  return { body: result.body, timestamp, saveLanguage, language: saveLanguage ?? logon, note };
+}
+
+/**
+ * A save message naming the elements the saved document leaves without a text of their own.
+ * BW stores each as "no text"; whether a text in a language other than the two compared by
+ * readForSave exists cannot be seen from the document.
+ */
+export function emptyTextNote(doc: string, language: string | undefined, purpose: 'save' | 'copy' = 'save'): string[] {
+  const empty = descriptionSlots(doc).filter((s) => s.own && s.empty && !s.component).map((s) => s.owner);
+  if (empty.length === 0) return [];
+  const where = language ? ` in ${language}` : ' in the logon language';
+  if (purpose === 'copy') {
+    return [
+      `${empty.length} element(s) of the source have no text${where} and have none in the copy ` +
+      `(${listNames(empty)}). A text one of them carries in another language was not copied; ` +
+      `set a description to give it one.`,
+    ];
+  }
+  return [
+    `${empty.length} element(s) have no text${where} and are saved ` +
+    `as empty (${listNames(empty)}). A text one of them carries in another language is no longer shown; ` +
+    `set a description to give it one.`,
+  ];
+}
+
+/** What a save cycle tells the mutation about the document it changes. */
+export interface SaveContext {
+  /** Language (ISO code) the document was read in and is saved in, when known. */
+  language?: string;
+}
+
 export async function withQueryDocument(
   client: BwClient,
   queryName: string,
-  mutate: (xml: string) => string,
+  mutate: (xml: string, ctx: SaveContext) => string,
   corrNr?: string,
+  /** The mutation keeps the priority lists in step itself, operation by operation. */
+  prioritiesSettled = false,
 ): Promise<{ messages: string[] }> {
   const nameLower = queryName.toLowerCase();
   const path = `/sap/bw/modeling/query/${bwSeg(nameLower)}/a`;
 
-  const getResult = await client.get(path, queryAccept());
-  const timestamp = getResult.headers['timestamp'];
-  if (!timestamp) {
-    throw new Error(`No timestamp header on GET ${path} — cannot do optimistic locking.`);
-  }
+  const read = await readForSave(path, queryAccept(), queryName);
+  const timestamp = read.timestamp;
 
   const csrf = await client.getCsrfToken();
   const lockResponse = await client.rawPost(`${path}?action=lock`, '', {
@@ -579,8 +788,13 @@ export async function withQueryDocument(
   const lockHandle = lockMatch[1];
 
   try {
-    const client2 = createClientFromEnv();
-    const mutated = await bindTextVariables(client2, mutate(stripCheckMarkers(getResult.body)));
+    // The save runs in the language of the read: it rewrites the texts of that language.
+    const client2 = createClientFromEnv(read.saveLanguage);
+    const original = stripCheckMarkers(read.body);
+    const edited = mutate(original, { language: read.language });
+    const cleaned = edited === original ? { doc: edited, removed: [] } : dropOrphanedSubComponents(edited);
+    const changed = cleaned.doc;
+    const mutated = await bindTextVariables(client2, prioritiesSettled ? changed : reconcilePriorities(original, changed));
 
     const csrf2 = await client2.getCsrfToken();
     const corrNrPrefix = corrNr ? `corrNr=${corrNr}&` : '';
@@ -596,6 +810,10 @@ export async function withQueryDocument(
       });
 
     const messages = parseCheckResult(putResponse.body);
+    if (read.note) messages.push(read.note);
+    messages.push(...emptyTextNote(mutated, read.language));
+    messages.push(...orphanNote(cleaned.removed));
+    messages.push(...(await linkedComponentsNote(client, queryName)));
     await client.get(`${path}?forceCacheUpdate=true`, queryAccept());
     return { messages };
   } finally {
@@ -644,14 +862,119 @@ function buildLayoutDimension(container: string, vid: string, iobj: string, desc
 }
 
 export interface LayoutOperation {
-  action: 'add' | 'remove' | 'add_structure' | 'remove_structure';
-  /** Container for add / add_structure (free only for characteristics). */
+  action: 'add' | 'remove' | 'move' | 'add_structure' | 'remove_structure' | 'dereference_structure' | 'replace_structure';
+  /** Container for add / add_structure (free only for characteristics); for move the area to move to. */
   target?: 'rows' | 'columns' | 'free';
-  /** Characteristic technical name (add / remove). */
+  /** Characteristic technical name (add / remove / move). */
   infoobject?: string;
   description?: string;
-  /** Reusable structure technical name (add_structure / remove_structure). */
+  /** Reusable structure technical name (add_structure / remove_structure / dereference_structure; replace_structure: the one put in place). */
   structure_name?: string;
+  /** move: a structure of the query instead of a characteristic. replace_structure: the structure of the query that is replaced. */
+  structure?: 'key_figures' | 'characteristics';
+  /** add / move: 1-based place in the target area; past the end appends. */
+  position?: number;
+  /** add / move: characteristic of the target area (or "key_figures" / "characteristics") to place the element before. */
+  before?: string;
+  /** add / move: as before, but after that element. */
+  after?: string;
+}
+
+interface AxisElement {
+  axis: 'rows' | 'columns' | 'free';
+  start: number;
+  end: number;
+  xml: string;
+  /** InfoObject of a characteristic, uppercased; empty for a structure without one. */
+  name: string;
+  id: string | undefined;
+  structure: boolean;
+}
+
+/** The elements of the three layout areas in document order, which is their order within an area. */
+export function listAxisElements(doc: string): AxisElement[] {
+  const region = locateMainComponentRegion(doc, 'layout lookup');
+  const sub = doc.slice(region.start, region.end);
+  const re = /<Qry:(rows|columns|free)\b[^>]*?(\/>|>[\s\S]*?<\/Qry:\1>)/g;
+  const out: AxisElement[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sub)) !== null) {
+    const openTag = m[0].match(/^<Qry:(?:rows|columns|free)\b[^>]*?\/?>/)?.[0] ?? m[0];
+    out.push({
+      axis: m[1] as AxisElement['axis'],
+      start: region.start + m.index,
+      end: region.start + m.index + m[0].length,
+      xml: m[0],
+      name: (openTag.match(/\binfoObjectName="([^"]*)"/)?.[1] ?? '').toUpperCase(),
+      id: openTag.match(/\bid="([^"]+)"/)?.[1],
+      structure: openTag.includes('xsi:type="Qry:CustomDimension"'),
+    });
+  }
+  return out;
+}
+
+type LayoutPlace = Pick<LayoutOperation, 'position' | 'before' | 'after'>;
+
+function checkLayoutPlace(op: LayoutOperation): void {
+  const given = [op.position, op.before, op.after].filter((v) => v !== undefined);
+  if (given.length > 1) throw new Error(`${op.action}: give only one of position, before and after.`);
+  if (op.position !== undefined && (!Number.isInteger(op.position) || op.position < 1)) {
+    throw new Error(`${op.action}: position must be a whole number from 1.`);
+  }
+}
+
+function findLayoutStructure(doc: string, which: 'key_figures' | 'characteristics'): AxisElement | undefined {
+  const structures = listAxisElements(doc).filter((e) => e.structure);
+  const keyFigures = findKeyFigureStructure(doc);
+  return which === 'key_figures'
+    ? structures.find((e) => keyFigures && e.start === keyFigures.start)
+    : structures.find((e) => !keyFigures || e.start !== keyFigures.start);
+}
+
+/** Move a characteristic or a structure to another place; the element itself is carried over unchanged. */
+export function moveAxisElement(doc: string, op: LayoutOperation): { doc: string; summary: string } {
+  const label = op.structure ? `the ${op.structure === 'key_figures' ? 'key figure' : 'characteristic'} structure` : op.infoobject!.toUpperCase();
+  const element = op.structure
+    ? findLayoutStructure(doc, op.structure)
+    : listAxisElements(doc).find((e) => !e.structure && e.name === op.infoobject!.toUpperCase());
+  if (!element) throw new Error(`move: ${label} is not present in the query layout (rows/columns/free).`);
+  const target = op.target ?? element.axis;
+  if (element.structure && target === 'free') throw new Error('move: a structure belongs in the rows or the columns.');
+  const self = op.before ?? op.after;
+  if (self !== undefined && (self === op.structure || (!op.structure && self.toUpperCase() === element.name))) {
+    throw new Error(`move: ${label} cannot be placed next to itself.`);
+  }
+  const retagged = element.xml
+    .replace(new RegExp(`^<Qry:${element.axis}\\b`), `<Qry:${target}`)
+    .replace(new RegExp(`</Qry:${element.axis}>$`), `</Qry:${target}>`);
+  const before = doc.slice(0, element.start).replace(/\n[ \t]*$/, '');
+  const out = insertAxisElement(before + doc.slice(element.end), target, retagged, op, `move ${label}`);
+  const place = listAxisElements(out).filter((e) => e.axis === target).findIndex((e) => e.id === element.id && e.name === element.name) + 1;
+  return { doc: out, summary: `move ${label} to ${target}, position ${place}` };
+}
+
+/** Insert a layout element into an area, at the place given or at its end. */
+export function insertAxisElement(doc: string, axis: string, fragment: string, place: LayoutPlace, context: string): string {
+  const elements = listAxisElements(doc).filter((e) => e.axis === axis);
+  const reference = place.before ?? place.after;
+  let at: number | undefined;
+  if (reference !== undefined) {
+    const hit = reference === 'key_figures' || reference === 'characteristics'
+      ? elements.find((e) => e.start === findLayoutStructure(doc, reference)?.start)
+      : elements.find((e) => !e.structure && e.name === reference.toUpperCase());
+    if (!hit) {
+      const known = elements.map((e) => (e.structure ? 'a structure' : e.name)).join(', ') || 'nothing';
+      throw new Error(`${context}: '${reference}' is not in ${axis} (there: ${known}).`);
+    }
+    at = place.before !== undefined ? hit.start : hit.end;
+  } else if (place.position !== undefined && place.position <= elements.length) {
+    at = elements[place.position - 1].start;
+  } else if (elements.length > 0) {
+    at = elements[elements.length - 1].end;
+  }
+  if (at === undefined) return spliceBefore(doc, '<Qry:runtimeProperties', fragment, `${context}: insertion point`);
+  const isEnd = elements.some((e) => e.end === at);
+  return isEnd ? doc.slice(0, at) + '\n' + fragment + doc.slice(at) : doc.slice(0, at) + fragment + '\n' + doc.slice(at);
 }
 
 export interface UpdateQueryLayoutArgs {
@@ -680,6 +1003,20 @@ export async function bwUpdateQueryLayout(
       if (!op.target || !['rows', 'columns', 'free'].includes(op.target)) {
         throw new Error(`add requires a target of rows, columns, or free.`);
       }
+      checkLayoutPlace(op);
+    } else if (op.action === 'move') {
+      if (Boolean(op.infoobject) === Boolean(op.structure)) throw new Error('move requires either an infoobject or a structure.');
+      if (op.structure && !['key_figures', 'characteristics'].includes(op.structure)) {
+        throw new Error('move: structure is "key_figures" or "characteristics".');
+      }
+      if (op.target !== undefined && !['rows', 'columns', 'free'].includes(op.target)) {
+        throw new Error('move: target is rows, columns, or free.');
+      }
+      if (op.structure && op.target === 'free') throw new Error('move: a structure belongs in the rows or the columns.');
+      checkLayoutPlace(op);
+      if (op.target === undefined && op.position === undefined && op.before === undefined && op.after === undefined) {
+        throw new Error('move requires a target, a position, before or after.');
+      }
     } else if (op.action === 'remove') {
       if (!op.infoobject) throw new Error('remove requires an infoobject.');
     } else if (op.action === 'add_structure') {
@@ -687,10 +1024,17 @@ export async function bwUpdateQueryLayout(
       if (!op.target || !['rows', 'columns'].includes(op.target)) {
         throw new Error('add_structure requires a target of rows or columns.');
       }
-    } else if (op.action === 'remove_structure') {
-      if (!op.structure_name) throw new Error('remove_structure requires a structure_name.');
+    } else if (op.action === 'remove_structure' || op.action === 'dereference_structure') {
+      if (!op.structure_name) throw new Error(`${op.action} requires a structure_name.`);
+    } else if (op.action === 'replace_structure') {
+      if (!op.structure_name) throw new Error('replace_structure requires the structure_name of the reusable structure to put in place.');
+      if (!op.structure || !['key_figures', 'characteristics'].includes(op.structure)) {
+        throw new Error('replace_structure requires structure ("key_figures" or "characteristics"): the structure of the query to replace.');
+      }
     } else {
-      throw new Error(`Invalid action '${op.action}' (expected add, remove, add_structure, or remove_structure).`);
+      throw new Error(
+        `Invalid action '${op.action}' (expected add, remove, move, add_structure, remove_structure, dereference_structure, or replace_structure).`
+      );
     }
   }
 
@@ -698,10 +1042,11 @@ export async function bwUpdateQueryLayout(
   // but structure resolution needs HTTP GETs. Each distinct structure is fetched once.
   const resolvedStructures = new Map<string, ResolvedStructure>();
   for (const op of ops) {
-    if (op.action === 'add_structure') {
-      const key = `${op.target}:${op.structure_name!.toLowerCase()}`;
+    if (op.action === 'add_structure' || op.action === 'replace_structure') {
+      const target = op.action === 'add_structure' ? (op.target as 'rows' | 'columns') : 'rows';
+      const key = `${target}:${op.structure_name!.toLowerCase()}`;
       if (!resolvedStructures.has(key)) {
-        resolvedStructures.set(key, await resolveStructure(client, op.structure_name!, op.target as 'rows' | 'columns'));
+        resolvedStructures.set(key, await resolveStructure(client, op.structure_name!, target));
       }
     }
   }
@@ -720,11 +1065,15 @@ export async function bwUpdateQueryLayout(
         const descEsc = escapeXml(op.description ?? iobj);
         const vid = allocateVirtualId(doc);
         const dimFragment = buildLayoutDimension(op.target!, vid, iobj, descEsc, op.description !== undefined);
-        doc = spliceBefore(doc, '<Qry:runtimeProperties', dimFragment, 'layout add: dimension insertion point');
+        doc = insertAxisElement(doc, op.target!, dimFragment, op, `add ${iobj}`);
         const selFragment =
           `<Qry:selections xsi:type="Qry:StandardFilterSelection" dimension="${vid}" infoObject="${iobj}" usageType="asStartValue"/>`;
         doc = insertIntoFilter(doc, selFragment, 'layout add: filter bookkeeping entry');
         summary.push(`add ${iobj} to ${op.target}`);
+      } else if (op.action === 'move') {
+        const moved = moveAxisElement(doc, op);
+        doc = moved.doc;
+        summary.push(moved.summary);
       } else if (op.action === 'remove') {
         const iobj = op.infoobject!.toUpperCase();
         const dim = matchDimensionElement(doc, iobj);
@@ -813,6 +1162,20 @@ export async function bwUpdateQueryLayout(
           if (!stillUsed) doc = removeSubComponentById(doc, id);
         }
         summary.push(`remove structure ${nameUpper} from ${struct.container}`);
+      } else if (op.action === 'dereference_structure') {
+        const nameUpper = op.structure_name!.toUpperCase();
+        const struct = findReusableStructureContainer(doc, nameUpper);
+        if (!struct) throw new Error(`Reusable structure '${nameUpper}' is not present in the query layout.`);
+        doc = dereferenceStructure(doc, struct);
+        summary.push(`structure ${nameUpper} turned into a structure of the query`);
+      } else if (op.action === 'replace_structure') {
+        const resolved = resolvedStructures.get(`rows:${op.structure_name!.toLowerCase()}`)!;
+        const struct = findStructure(doc, op.structure!);
+        if (!struct) {
+          throw new Error(`replace_structure: the query has no ${op.structure === 'key_figures' ? 'key figure' : 'characteristic'} structure.`);
+        }
+        doc = replaceStructure(doc, struct, resolved);
+        summary.push(`replace the ${op.structure === 'key_figures' ? 'key figure' : 'characteristic'} structure with ${resolved.technicalName}`);
       }
     }
     return doc;
@@ -829,8 +1192,17 @@ export async function bwUpdateQueryLayout(
 
 // ── Filter ───────────────────────────────────────────────────────────────────
 
+/** Operators a restriction to one value can carry; an interval is always "Between". */
+export const FILTER_OPERATORS = ['Equal', 'GreaterEqual', 'GreaterThan', 'LessEqual', 'LessThan', 'ContainsPattern'] as const;
+export type FilterOperator = (typeof FILTER_OPERATORS)[number];
+
+/** The two lists of the filter: the fixed filter and the default values. */
+export type FilterUsage = 'filter' | 'default';
+type TokenUsage = 'asFilter' | 'asStartValue';
+
 export interface FilterValue {
-  value: string;
+  /** External value; omitted when the lower bound of an interval comes from a variable. */
+  value?: string;
   internal_value?: string;
   description?: string;
   /** Upper bound of an interval; when set the token becomes operator="Between". */
@@ -839,6 +1211,14 @@ export interface FilterValue {
   high_description?: string;
   /** Emit exclude="true" on the token (exclusion / "not equal") restriction. */
   exclude?: boolean;
+  /** Comparison for a single value (default Equal). Not for intervals and hierarchy nodes. */
+  operator?: FilterOperator;
+  /** Variable supplying the lower bound of an interval, with an optional offset. */
+  variable?: string;
+  offset?: number;
+  /** Variable supplying the upper bound of an interval, with an optional offset. */
+  high_variable?: string;
+  high_offset?: number;
   /** Set by the hierarchy check: the node is a characteristic value, not a text node. */
   value_node?: boolean;
   /**
@@ -848,16 +1228,41 @@ export interface FilterValue {
   node_type?: 'text' | 'value';
 }
 
+export interface FilterVariableRef {
+  name: string;
+  operator?: FilterOperator;
+  /** Offset added to the variable value (e.g. -1 for the previous period). */
+  offset?: number;
+  exclude?: boolean;
+}
+
 export interface FilterOperation {
-  action: 'set_values' | 'set_variable' | 'remove';
+  action: 'set_values' | 'set_variable' | 'set_key_figure' | 'remove' | 'use_reusable_filter' | 'remove_reusable_filter' | 'save_as_reusable_filter';
+  /** Technical name of the reusable filter (use_reusable_filter, save_as_reusable_filter). */
+  filter_name?: string;
+  /** save_as_reusable_filter: package of the new filter (default $TMP). */
+  package?: string;
+  /** remove_reusable_filter: keep its restrictions as restrictions of the query (default true). */
+  keep_restrictions?: boolean;
   /**
    * Characteristic technical name. Required for set_values and remove; for
    * set_variable it is derived from the variable definition and may be omitted.
    */
   infoobject?: string;
+  /** Which list the operation works on: the fixed filter (default) or the default values. */
+  usage?: FilterUsage;
   values?: FilterValue[];
+  /** Variables restricting the characteristic, next to or instead of values (set_values). */
+  variables?: FilterVariableRef[];
   /** Technical name of the reusable variable (required for set_variable). */
   variable_name?: string;
+  /** Hierarchy the values are nodes of; also the hierarchy of node_variable. */
+  hierarchy?: string;
+  /** Hierarchy node variable restricting the characteristic (needs hierarchy). */
+  node_variable?: string;
+  /** Key figure restricting the query as a whole (set_key_figure). */
+  key_figure?: string;
+  description?: string;
 }
 
 export interface UpdateQueryFilterArgs {
@@ -866,44 +1271,92 @@ export interface UpdateQueryFilterArgs {
   transport?: string;
 }
 
+const KYF_FILTER = '1KYFNM';
+
+function parameterValue(tag: 'fromValue' | 'toValue', external: string, internal: string): string {
+  return `<Qry:${tag} internalValue="${escapeXml(internal)}">
+    <Qry:type>Value</Qry:type>
+    <Qry:value>${escapeXml(external)}</Qry:value>
+  </Qry:${tag}>`;
+}
+
+function parameterVariable(tag: 'fromValue' | 'toValue', name: string, componentId: string): string {
+  return `<Qry:${tag}>
+    <Qry:type>VariableCIN</Qry:type>
+    <Qry:value>${escapeXml(name.toUpperCase())}</Qry:value>
+    <Qry:variable>${componentId}</Qry:variable>
+  </Qry:${tag}>`;
+}
+
 /**
- * Build one fixed-value filter token. A single value emits operator="Equal";
- * when a high bound is given it emits operator="Between" with a toValue. exclude
- * produces an exclusion restriction. Attribute order follows the traced wire
- * form (see payloads/query_edit_delta2_variables_structures_ranges.md §5).
+ * Build one filter token for fixed values. A single value carries its operator
+ * (default Equal); a high bound makes it operator="Between", and either bound may
+ * come from a variable with an offset. Attribute order follows the traced wire form.
+ * variableIds maps a variable name (upper case) to the component id it is embedded under.
  */
-export function buildFilterToken(v: FilterValue): string {
-  const valueEsc = escapeXml(v.value);
-  const internalEsc = escapeXml(v.internal_value ?? v.value);
+export function buildFilterToken(
+  v: FilterValue,
+  usage: TokenUsage = 'asFilter',
+  variableIds: Map<string, string> = new Map()
+): string {
   const excludeAttr = v.exclude ? ' exclude="true"' : '';
   const fromDescAttr = v.description !== undefined ? ` fromValueDesc="${escapeXml(v.description)}"` : '';
-  const hasHigh = v.high !== undefined && v.high !== '';
-  if (hasHigh) {
-    const highEsc = escapeXml(v.high!);
-    const highInternalEsc = escapeXml(v.high_internal_value ?? v.high!);
-    const toDescAttr = v.high_description !== undefined ? ` toValueDesc="${escapeXml(v.high_description)}"` : '';
-    return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter"${excludeAttr}${fromDescAttr}${toDescAttr} operator="Between">
-  <Qry:fromValue internalValue="${internalEsc}">
-    <Qry:type>Value</Qry:type>
-    <Qry:value>${valueEsc}</Qry:value>
-  </Qry:fromValue>
-  <Qry:toValue internalValue="${highInternalEsc}">
-    <Qry:type>Value</Qry:type>
-    <Qry:value>${highEsc}</Qry:value>
-  </Qry:toValue>
+  const hasHigh = (v.high !== undefined && v.high !== '') || !!v.high_variable;
+  const idOf = (name: string): string => {
+    const id = variableIds.get(name.toUpperCase());
+    if (!id) throw new Error(`Variable '${name.toUpperCase()}' was not resolved.`);
+    return id;
+  };
+  if (!hasHigh) {
+    if (v.variable) {
+      throw new Error(
+        `Variable '${v.variable.toUpperCase()}' as a single value belongs in "variables"; in "values" a variable is a bound of an interval.`
+      );
+    }
+    if (v.value === undefined) throw new Error('A filter value requires "value".');
+    const operator = v.operator ?? 'Equal';
+    return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="${usage}"${excludeAttr}${fromDescAttr} operator="${operator}">
+  ${parameterValue('fromValue', v.value, v.internal_value ?? v.value)}
 </Qry:tokens>`;
   }
-  return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter"${excludeAttr}${fromDescAttr} operator="Equal">
-  <Qry:fromValue internalValue="${internalEsc}">
-    <Qry:type>Value</Qry:type>
-    <Qry:value>${valueEsc}</Qry:value>
-  </Qry:fromValue>
+  if (v.operator !== undefined && (v.operator as string) !== 'Between') {
+    throw new Error(`An interval is always "Between"; operator '${v.operator}' applies to a single value.`);
+  }
+  if (!v.variable && v.value === undefined) throw new Error('An interval requires "value" or "variable" as its lower bound.');
+  const toDescAttr = v.high_description !== undefined ? ` toValueDesc="${escapeXml(v.high_description)}"` : '';
+  const fromShiftAttr = v.variable && v.offset ? ` fromShift="${v.offset}"` : '';
+  const toShiftAttr = v.high_variable && v.high_offset ? ` toShift="${v.high_offset}"` : '';
+  const from = v.variable
+    ? parameterVariable('fromValue', v.variable, idOf(v.variable))
+    : parameterValue('fromValue', v.value!, v.internal_value ?? v.value!);
+  const to = v.high_variable
+    ? parameterVariable('toValue', v.high_variable, idOf(v.high_variable))
+    : parameterValue('toValue', v.high!, v.high_internal_value ?? v.high!);
+  return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="${usage}"${excludeAttr}${fromShiftAttr}${fromDescAttr}${toShiftAttr}${toDescAttr} operator="Between">
+  ${from}
+  ${to}
 </Qry:tokens>`;
 }
 
+/** What the modeling tools derive from a variable definition for the token that uses it. */
+function variableSelectionType(definitionXml: string): 'areaSelection' | 'selectionOption' | 'table' | 'nodes' {
+  if (/<Qry:type>HierarchyNodes<\/Qry:type>/.test(definitionXml)) return 'nodes';
+  const represents = definitionXml.match(/<Qry:represents>(\w+)<\/Qry:represents>/)?.[1];
+  if (represents === 'SelectionOption') return 'selectionOption';
+  if (represents === 'Precalculated') return 'table';
+  return 'areaSelection';
+}
+
 /** Build a SelectionVariable token referencing an embedded variable subComponent. */
-function buildVariableToken(componentId: string): string {
-  return `<Qry:tokens xsi:type="Qry:SelectionVariable" usageType="asFilter" selectionType="areaSelection" operator="Equal" variable="${componentId}"/>`;
+export function buildVariableToken(
+  componentId: string,
+  usage: TokenUsage = 'asFilter',
+  ref: Omit<FilterVariableRef, 'name'> = {},
+  selectionType: string = 'areaSelection'
+): string {
+  const excludeAttr = ref.exclude ? ' exclude="true"' : '';
+  const shiftAttr = ref.offset ? ` shift="${ref.offset}"` : '';
+  return `<Qry:tokens xsi:type="Qry:SelectionVariable" usageType="${usage}"${excludeAttr} selectionType="${selectionType}" operator="${ref.operator ?? 'Equal'}"${shiftAttr} variable="${componentId}"/>`;
 }
 
 /** Build a new asFilter StandardFilterSelection block for the InfoObject. */
@@ -944,14 +1397,25 @@ export function buildFilterSelection(vid: string, iobj: string, tokens: string):
 </Qry:selections>`;
 }
 
+const TOKEN_RE = /<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g;
+
+/** The list a token belongs to; a token without the attribute is a fixed filter value. */
+function tokenUsageOf(token: string): TokenUsage {
+  const openTag = token.match(/^<Qry:tokens\b[^>]*?\/?>/)?.[0] ?? token;
+  return openTag.includes('usageType="asStartValue"') ? 'asStartValue' : 'asFilter';
+}
+
 /**
- * Replace all Qry:tokens elements of an existing selection with a new token list,
- * keeping the rest (defaultHint, localDimension) intact. Tokens sit between
- * defaultHint and localDimension, so the new list is inserted before
+ * Replace the Qry:tokens elements of an existing selection with a new token list,
+ * keeping the rest (defaultHint, localDimension) intact. With a usage only the
+ * tokens of that list are replaced and those of the other list stay. Tokens sit
+ * between defaultHint and localDimension, so the new list is inserted before
  * localDimension (or before the closing tag if none is present).
  */
-export function setTokensInSelection(selection: string, newTokens: string): string {
-  const stripped = selection.replace(/<Qry:tokens\b[^>]*?(\/>|>[\s\S]*?<\/Qry:tokens>)/g, '');
+export function setTokensInSelection(selection: string, newTokens: string, usage?: TokenUsage): string {
+  let expanded = selection;
+  if (!selection.endsWith('</Qry:selections>')) expanded = selection.replace(/\/>$/, '></Qry:selections>');
+  const stripped = expanded.replace(TOKEN_RE, (token) => (usage && tokenUsageOf(token) !== usage ? token : ''));
   const locIdx = stripped.indexOf('<Qry:localDimension');
   if (locIdx >= 0) {
     return stripped.slice(0, locIdx) + newTokens + '\n  ' + stripped.slice(locIdx);
@@ -960,24 +1424,142 @@ export function setTokensInSelection(selection: string, newTokens: string): stri
   return stripped.slice(0, closeIdx) + newTokens + '\n' + stripped.slice(closeIdx);
 }
 
-/**
- * Set the asFilter selection for a characteristic to the given token list. If a
- * selection already exists it keeps its structure (localDimension) and only its
- * tokens are replaced; otherwise a fresh selection is inserted before
- * `</Qry:filter>`.
- */
-function upsertFilterSelection(doc: string, iobj: string, tokens: string): string {
-  const existing = findFilterSelection(
-    doc,
-    (ot) => ot.includes(`infoObject="${iobj}"`) && ot.includes('usageType="asFilter"')
-  );
-  if (existing) {
-    const updated = setTokensInSelection(existing.full, tokens);
-    return doc.slice(0, existing.start) + updated + doc.slice(existing.end);
+type FilterSelectionHit = { full: string; start: number; end: number; usage: string };
+
+/** The selections of one characteristic in the query's own filter. */
+function filterSelectionsOf(doc: string, iobj: string): { axis?: FilterSelectionHit; fixed?: FilterSelectionHit } {
+  const region = ownSelectionsRegion(doc, 'selection lookup');
+  const sub = doc.slice(region.start, region.end);
+  const out: { axis?: FilterSelectionHit; fixed?: FilterSelectionHit } = {};
+  const re = /<Qry:selections\b[^>]*?(\/>|>[\s\S]*?<\/Qry:selections>)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sub)) !== null) {
+    const openTag = m[0].match(/^<Qry:selections\b[^>]*?\/?>/)?.[0] ?? m[0];
+    if (!openTag.includes(`infoObject="${iobj}"`)) continue;
+    const usage = openTag.match(/\busageType="([^"]+)"/)?.[1] ?? 'asFilter';
+    const hit = { full: m[0], start: region.start + m.index, end: region.start + m.index + m[0].length, usage };
+    if (usage === 'asFilter') out.fixed ??= hit;
+    else out.axis ??= hit;
   }
-  const vid = allocateVirtualId(doc);
-  const selFragment = buildFilterSelection(vid, iobj, tokens);
-  return insertIntoFilter(doc, selFragment, 'filter selection insertion');
+  return out;
+}
+
+const NEEDS_LAYOUT =
+  'Default values need the characteristic in the rows, columns or free characteristics; add it there first (layout, target "free").';
+
+/**
+ * Set or clear the tokens of one list for a characteristic. A characteristic of
+ * the layout has one selection for both lists: it is "asStartValue" without fixed
+ * values and "asStartValueAndFilter" with them. A characteristic outside the
+ * layout has an "asFilter" selection with its own dimension, which exists only as
+ * long as it has values. tokens === null clears the list.
+ */
+const REUSABLE_LINK = '<Qry:type>CINLink</Qry:type>';
+
+export function applyFilterTokens(doc: string, iobj: string, usage: TokenUsage, tokens: string | null): string {
+  const { axis, fixed } = filterSelectionsOf(doc, iobj);
+  if (usage === 'asStartValue') {
+    if (!axis) throw new Error(`${NEEDS_LAYOUT} ('${iobj}')`);
+    if (tokens === null && !(axis.full.match(TOKEN_RE) ?? []).some((t) => tokenUsageOf(t) === 'asStartValue')) {
+      throw new Error(`No default values found for InfoObject '${iobj}'.`);
+    }
+    return doc.slice(0, axis.start) + setTokensInSelection(axis.full, tokens ?? '', 'asStartValue') + doc.slice(axis.end);
+  }
+  // A fixed filter kept in a selection of its own stays there.
+  if (fixed) {
+    // A selection that links a reusable filter stays, also without restrictions of its own.
+    if (tokens === null && fixed.full.includes(REUSABLE_LINK)) {
+      return doc.slice(0, fixed.start) + setTokensInSelection(fixed.full, '', 'asFilter') + doc.slice(fixed.end);
+    }
+    if (tokens === null) return doc.slice(0, fixed.start) + doc.slice(fixed.end);
+    return doc.slice(0, fixed.start) + setTokensInSelection(fixed.full, tokens, 'asFilter') + doc.slice(fixed.end);
+  }
+  if (axis) {
+    if (tokens === null && axis.usage !== 'asStartValueAndFilter') {
+      throw new Error(`No asFilter selection found for InfoObject '${iobj}'.`);
+    }
+    const updated = setTokensInSelection(axis.full, tokens ?? '', 'asFilter').replace(
+      /^(<Qry:selections\b[^>]*?\busageType=")[^"]*"/,
+      `$1${tokens === null && !axis.full.includes(REUSABLE_LINK) ? 'asStartValue' : 'asStartValueAndFilter'}"`
+    );
+    return doc.slice(0, axis.start) + updated + doc.slice(axis.end);
+  }
+  if (tokens === null) throw new Error(`No asFilter selection found for InfoObject '${iobj}'.`);
+  return insertIntoFilter(doc, buildFilterSelection(allocateVirtualId(doc), iobj, tokens), 'filter selection insertion');
+}
+
+/**
+ * Name the hierarchy of a node filter on the characteristic itself, as the modeling
+ * tools do; without it the save reports inconsistent hierarchy settings. A hierarchy
+ * the characteristic already carries stays, and whether it is displayed is not touched.
+ */
+export function assignFilterHierarchy(doc: string, iobj: string, hierarchy: string): string {
+  let start: number;
+  let end: number;
+  const dim = matchDimensionElement(doc, iobj);
+  if (dim) {
+    ({ start, end } = dim);
+  } else {
+    const fixed = filterSelectionsOf(doc, iobj).fixed;
+    const at = fixed ? fixed.full.indexOf('<Qry:localDimension') : -1;
+    const close = fixed ? fixed.full.indexOf('</Qry:localDimension>') : -1;
+    if (!fixed || at < 0 || close < 0) return doc;
+    start = fixed.start + at;
+    end = fixed.start + close;
+  }
+  const block = doc.slice(start, end);
+  const hier = /<Qry:hierarchy\b[^>]*?(\/>|>[\s\S]*?<\/Qry:hierarchy>)/.exec(block);
+  if (!hier) return doc;
+  const name = /<Qry:name\b[^>]*?(\/>|>[\s\S]*?<\/Qry:name>)/.exec(hier[0]);
+  if (name && /<Qry:value>[^<]+<\/Qry:value>/.test(name[0])) return doc;
+  const nameEl = `<Qry:name><Qry:type>Value</Qry:type><Qry:value>${escapeXml(hierarchy.toUpperCase())}</Qry:value></Qry:name>`;
+  let updated: string;
+  if (name) {
+    updated = hier[0].slice(0, name.index) + nameEl + hier[0].slice(name.index + name[0].length);
+  } else if (hier[0].endsWith('/>')) {
+    updated = `${hier[0].slice(0, -2)}>${nameEl}</Qry:hierarchy>`;
+  } else {
+    const open = hier[0].indexOf('>') + 1;
+    updated = hier[0].slice(0, open) + nameEl + hier[0].slice(open);
+  }
+  return doc.slice(0, start + hier.index) + updated + doc.slice(start + hier.index + hier[0].length);
+}
+
+/** The key figure selection of the filter, if the query has one. */
+function findKeyFigureFilter(doc: string): { full: string; start: number; end: number } | null {
+  return findFilterSelection(doc, (ot) => ot.includes('xsi:type="Qry:KeyFigureFilterSelection"'));
+}
+
+function buildKeyFigureFilter(vid: string, kyf: string, description: string): string {
+  return `<Qry:selections xsi:type="Qry:KeyFigureFilterSelection" id="${vid}" infoObject="${KYF_FILTER}" usageType="asFilter">
+  <Qry:defaultHint>
+    <Qry:type>InfoObject</Qry:type>
+    <Qry:value>${KYF_FILTER}</Qry:value>
+  </Qry:defaultHint>
+  <Qry:tokens xsi:type="Qry:SelectionRange" selectionType="keyFigure" fromValueDesc="${escapeXml(description)}" operator="Equal">
+    <Qry:fromValue>
+      <Qry:type>Value</Qry:type>
+      <Qry:value>${kyf}</Qry:value>
+    </Qry:fromValue>
+  </Qry:tokens>
+</Qry:selections>`;
+}
+
+/** Variable component ids a fragment refers to. */
+function variableIdsIn(fragment: string): string[] {
+  return [
+    ...[...fragment.matchAll(/\b(?:variable|shiftVariable|fromShiftVariable|toShiftVariable)="([^"]+)"/g)].map((m) => m[1]),
+    ...[...fragment.matchAll(/<Qry:variable>([^<]+)<\/Qry:variable>/g)].map((m) => m[1]),
+  ];
+}
+
+/** Drop embedded variables nothing in the document refers to any more. */
+function dropUnreferencedVariables(doc: string, candidateIds: Iterable<string>): string {
+  for (const id of new Set(candidateIds)) {
+    const without = removeSubComponentById(doc, id);
+    if (without !== doc && !without.includes(id)) doc = without;
+  }
+  return doc;
 }
 
 /** True if a Qry:subComponents element with the given id already exists. */
@@ -1076,94 +1658,338 @@ export async function resolveVariable(client: BwClient, variableName: string): P
   return { componentId, characteristic, subComponentXml, extraSubComponents };
 }
 
+/** Names of the variables one filter operation refers to, node variable excluded. */
+function variablesOfFilterOperation(op: FilterOperation): string[] {
+  const names: string[] = [];
+  if (op.variable_name) names.push(op.variable_name);
+  for (const v of op.variables ?? []) names.push(v.name);
+  for (const v of op.values ?? []) {
+    if (v.variable) names.push(v.variable);
+    if (v.high_variable) names.push(v.high_variable);
+  }
+  return names;
+}
+
+export function checkFilterOperation(op: FilterOperation): void {
+  const usage = op.usage ?? 'filter';
+  if (usage !== 'filter' && usage !== 'default') {
+    throw new Error(`Invalid usage '${op.usage}' (expected filter or default).`);
+  }
+  const what = `${op.action} on '${op.infoobject ?? op.variable_name ?? op.key_figure ?? ''}'`;
+  if (op.action === 'use_reusable_filter') {
+    if (!op.filter_name) throw new Error('use_reusable_filter requires a filter_name.');
+    return;
+  }
+  if (op.action === 'remove_reusable_filter') return;
+  if (op.action === 'save_as_reusable_filter') {
+    if (!op.filter_name) throw new Error('save_as_reusable_filter requires a filter_name.');
+    if (!op.description) throw new Error('save_as_reusable_filter requires a description for the new filter.');
+    return;
+  }
+  if (op.action === 'set_key_figure') {
+    if (!op.key_figure) throw new Error('set_key_figure requires a key_figure.');
+    if (usage === 'default') throw new Error('A key figure is restricted in the fixed filter only, not in the default values.');
+    return;
+  }
+  if (op.action === 'remove') {
+    if (!op.infoobject) throw new Error('remove requires an infoobject.');
+    return;
+  }
+  if (op.action !== 'set_values' && op.action !== 'set_variable') {
+    throw new Error(
+      `Invalid action '${op.action}' (expected set_values, set_variable, set_key_figure, remove, ` +
+      `use_reusable_filter, remove_reusable_filter, or save_as_reusable_filter).`
+    );
+  }
+  if (op.action === 'set_variable' && !op.variable_name) throw new Error('set_variable requires a variable_name.');
+  if (op.action === 'set_values') {
+    if (!op.infoobject) throw new Error('set_values requires an infoobject.');
+    const count = (op.values?.length ?? 0) + (op.variables?.length ?? 0) + (op.node_variable ? 1 : 0);
+    if (count === 0) {
+      throw new Error(`set_values on '${op.infoobject}' requires values, variables or a node_variable.`);
+    }
+  }
+  if (op.infoobject?.toUpperCase() === KYF_FILTER) {
+    throw new Error(`${what}: a key figure is restricted with set_key_figure.`);
+  }
+  if (op.node_variable && !op.hierarchy) {
+    throw new Error(`${what}: node_variable requires the hierarchy it selects nodes of.`);
+  }
+  checkSelectionTokens(what, op, usage === 'default');
+}
+
+/** The rules the selection dialog of the modeling tools enforces on values and variables. */
+function checkSelectionTokens(
+  what: string,
+  spec: { values?: FilterValue[]; variables?: FilterVariableRef[]; hierarchy?: string },
+  defaultValues = false
+): void {
+  const checkOperator = (operator: string | undefined, where: string) => {
+    if (operator === undefined) return;
+    if (!(FILTER_OPERATORS as readonly string[]).includes(operator)) {
+      throw new Error(`${what}: invalid operator '${operator}' on ${where} (expected ${FILTER_OPERATORS.join(', ')}).`);
+    }
+    if (operator === 'ContainsPattern' && defaultValues) {
+      throw new Error(`${what}: a pattern cannot be a default value.`);
+    }
+  };
+  for (const v of spec.values ?? []) {
+    const isInterval = (v.high !== undefined && v.high !== '') || !!v.high_variable;
+    if (!isInterval) checkOperator(v.operator, `value '${v.value}'`);
+    if (spec.hierarchy && (v.operator || v.variable || v.high_variable)) {
+      throw new Error(`${what}: a hierarchy node is restricted by its name only, without operator or variable bound.`);
+    }
+    if (v.offset !== undefined && !v.variable) throw new Error(`${what}: "offset" needs "variable" as the lower bound.`);
+    if (v.high_offset !== undefined && !v.high_variable) throw new Error(`${what}: "high_offset" needs "high_variable".`);
+  }
+  for (const v of spec.variables ?? []) {
+    if (!v.name) throw new Error(`${what}: each entry of "variables" requires a name.`);
+    checkOperator(v.operator, `variable '${v.name}'`);
+    if (v.operator === 'ContainsPattern') throw new Error(`${what}: a variable cannot be compared by pattern.`);
+    if (v.exclude && v.operator && v.operator !== 'Equal') {
+      throw new Error(`${what}: an excluded variable keeps the operator Equal.`);
+    }
+  }
+}
+
 /**
- * bw_update_query_filter — set or remove fixed restrictions (single values,
- * intervals, exclusions) and variable references on characteristics of an
- * existing BW Query. All operations are applied in one read-modify-write save
- * cycle (one PUT).
+ * bw_update_query_filter — set or remove the restrictions of a query: the fixed
+ * filter and the default values of a characteristic (single values with an
+ * operator, intervals, exclusions, hierarchy nodes, variables with offset) and
+ * the key figure of a query without a key figure structure. All operations are
+ * applied in one read-modify-write save cycle (one PUT).
  */
 export async function bwUpdateQueryFilter(
   client: BwClient,
   args: UpdateQueryFilterArgs
 ): Promise<string> {
-  const ops = args.operations;
-  if (!Array.isArray(ops) || ops.length === 0) {
+  if (!Array.isArray(args.operations) || args.operations.length === 0) {
     throw new Error('operations must be a non-empty array.');
   }
-  for (const op of ops) {
-    if (op.action === 'set_values') {
-      if (!op.infoobject) throw new Error('set_values requires an infoobject.');
-      if (!Array.isArray(op.values) || op.values.length === 0) {
-        throw new Error(`set_values on '${op.infoobject}' requires a non-empty values array.`);
-      }
-    } else if (op.action === 'set_variable') {
-      if (!op.variable_name) throw new Error('set_variable requires a variable_name.');
-    } else if (op.action === 'remove') {
-      if (!op.infoobject) throw new Error('remove requires an infoobject.');
-    } else {
-      throw new Error(`Invalid action '${op.action}' (expected set_values, set_variable, or remove).`);
-    }
+  for (const op of args.operations) checkFilterOperation(op);
+  const saveAs = args.operations.find((op) => op.action === 'save_as_reusable_filter');
+  if (!saveAs) return applyQueryFilterOperations(client, args, args.operations);
+  if (args.operations.length > 1) {
+    throw new Error('save_as_reusable_filter stands alone: it creates a component, so no other operation goes into the same call.');
   }
 
+  // The fixed filter becomes a component of its own; the query then uses that component in
+  // place of the values, which is what makes a later change of the filter reach the query.
+  const filterName = saveAs.filter_name!.trim().toUpperCase();
+  const queryDoc = stripCheckMarkers(
+    (await client.get(`/sap/bw/modeling/query/${bwSeg(args.query_name.toLowerCase())}/a`, queryAccept())).body,
+  );
+  const extract = extractFixedFilter(queryDoc);
+  const { bwCreatePlanningFilter } = await import('./planning_filter_write.js');
+  const created = JSON.parse(
+    await bwCreatePlanningFilter(createClientFromEnv(), {
+      filter_name: filterName,
+      infoprovider: mainComponentProviderName(queryDoc),
+      description: saveAs.description!,
+      package: saveAs.package,
+      transport: args.transport,
+      content: { subComponents: extract.subComponents, selections: buildExtractedSelections(extract) },
+    }),
+  ) as { success: boolean; messages: string[] };
+  const removeCreated = async (): Promise<boolean> => {
+    const { bwDelete } = await import('./delete.js');
+    return bwDelete(createClientFromEnv(), 'elem', filterName).then(() => true, () => false);
+  };
+  if (!created.success) {
+    const removed = await removeCreated();
+    throw new Error(
+      `Reusable filter ${filterName} was not accepted: ${created.messages.join('; ')}` +
+        (removed ? '' : ` It exists in that state; delete it before trying again.`),
+    );
+  }
+  try {
+    const result = JSON.parse(
+      await applyQueryFilterOperations(client, args, [
+        ...extract.selections.map((sel) => ({ action: 'remove' as const, infoobject: sel.infoObject })),
+        { action: 'use_reusable_filter' as const, filter_name: filterName },
+      ]),
+    ) as { check_messages: string[] };
+    return JSON.stringify({
+      success: true,
+      query_name: args.query_name.toUpperCase(),
+      applied_operations: [
+        `save the fixed filter as reusable filter ${filterName} (${extract.selections.map((sel) => sel.infoObject).join(', ')}) and use it in the query`,
+      ],
+      check_messages: result.check_messages,
+    });
+  } catch (err) {
+    const removed = await removeCreated();
+    throw new Error(
+      `${(err as Error).message}\n` +
+        (removed
+          ? `Reusable filter ${filterName} was removed again; the query is as it was.`
+          : `Reusable filter ${filterName} was created and could not be removed, most likely because the query was saved with it despite the errors. Read the query, correct it or take the filter out (remove_reusable_filter), then delete the filter if it is not wanted.`),
+    );
+  }
+}
+
+async function applyQueryFilterOperations(
+  client: BwClient,
+  args: UpdateQueryFilterArgs,
+  ops: FilterOperation[],
+): Promise<string> {
   // Resolve every referenced variable up front: the mutate callback is synchronous
   // but variable resolution needs HTTP GETs. Each distinct variable is fetched once.
   const resolvedVars = new Map<string, ResolvedVariable>();
+  const resolve = async (name: string): Promise<ResolvedVariable> => {
+    const key = name.toUpperCase();
+    if (!resolvedVars.has(key)) resolvedVars.set(key, await resolveVariable(client, name));
+    return resolvedVars.get(key)!;
+  };
   for (const op of ops) {
-    if (op.action === 'set_variable') {
-      const key = op.variable_name!.toLowerCase();
-      if (!resolvedVars.has(key)) {
-        resolvedVars.set(key, await resolveVariable(client, op.variable_name!));
+    for (const name of variablesOfFilterOperation(op)) {
+      const resolved = await resolve(name);
+      const selectionType = variableSelectionType(resolved.subComponentXml);
+      if (selectionType === 'nodes') {
+        throw new Error(`Variable '${name.toUpperCase()}' is a hierarchy node variable; pass it as node_variable with its hierarchy.`);
+      }
+      const ref = op.variables?.find((v) => v.name.toUpperCase() === name.toUpperCase());
+      if (ref?.exclude && selectionType === 'table') {
+        throw new Error(`Variable '${name.toUpperCase()}' is a precalculated value set and cannot be excluded.`);
+      }
+    }
+    if (op.node_variable) {
+      const resolved = await resolve(op.node_variable);
+      const name = op.node_variable.toUpperCase();
+      if (variableSelectionType(resolved.subComponentXml) !== 'nodes') {
+        throw new Error(`Variable '${name}' is not a hierarchy node variable; node_variable needs one.`);
+      }
+      if (op.infoobject && resolved.characteristic !== op.infoobject.toUpperCase()) {
+        throw new Error(`Variable '${name}' is defined on '${resolved.characteristic}', not on '${op.infoobject.toUpperCase()}'.`);
       }
     }
   }
+  const variableIds = new Map([...resolvedVars].map(([name, v]) => [name, v.componentId] as const));
+
+  const reusableFilters = new Map<string, ReusableFilter>();
+  for (const op of ops) {
+    if (op.action !== 'use_reusable_filter') continue;
+    const name = op.filter_name!.trim().toUpperCase();
+    if (!reusableFilters.has(name)) reusableFilters.set(name, await readReusableFilter(client, name));
+  }
+
+  // Hierarchy nodes are checked the way a member restriction checks them.
+  const nodeChecks = ops
+    .filter((op) => op.hierarchy && (op.values ?? []).length > 0)
+    .map((op) => ({
+      action: 'add_key_figure',
+      restrictions: [{ infoobject: op.infoobject!, hierarchy: op.hierarchy, values: op.values }],
+    })) as unknown as KeyFigureOperation[];
+  if (nodeChecks.length > 0) await checkHierarchyNodes(client, args.query_name, 'key_figures', nodeChecks);
 
   const summary: string[] = [];
   const mutate = (xml: string): string => {
     let doc = xml;
-    for (const op of ops) {
-      if (op.action === 'set_values') {
-        const iobj = op.infoobject!.toUpperCase();
-        const tokens = op.values!.map(buildFilterToken).join('\n  ');
-        doc = upsertFilterSelection(doc, iobj, tokens);
-        summary.push(`set ${op.values!.length} value(s) on ${iobj}`);
-      } else if (op.action === 'set_variable') {
-        const resolved = resolvedVars.get(op.variable_name!.toLowerCase())!;
-        const iobj = resolved.characteristic.toUpperCase();
-        // Embed the variable definition (and its transitive references) as
-        // subComponents before mainComponent, skipping any already present.
-        if (!hasSubComponentId(doc, resolved.componentId)) {
-          doc = insertSubComponent(doc, resolved.subComponentXml);
-        }
-        for (const extra of resolved.extraSubComponents) {
-          if (!hasSubComponentId(doc, extra.id)) {
-            doc = insertSubComponent(doc, extra.xml);
-          }
-        }
-        const tokens = buildVariableToken(resolved.componentId);
-        doc = upsertFilterSelection(doc, iobj, tokens);
-        summary.push(`set variable ${op.variable_name!.toUpperCase()} on ${iobj}`);
-      } else if (op.action === 'remove') {
-        const iobj = op.infoobject!.toUpperCase();
-        const found = findFilterSelection(
-          doc,
-          (ot) => ot.includes(`infoObject="${iobj}"`) && ot.includes('usageType="asFilter"')
-        );
-        if (!found) {
-          throw new Error(`No asFilter selection found for InfoObject '${iobj}'.`);
-        }
-        // Capture variable ids referenced by this selection before removing it.
-        const varIds = [...found.full.matchAll(/\bvariable="([^"]+)"/g)].map((m) => m[1]);
-        doc = doc.slice(0, found.start) + doc.slice(found.end);
-        // Drop the variable subComponent when no remaining token references it.
-        // This scan stays document-wide on purpose: member groups elsewhere can
-        // also reference a variable by id.
-        for (const varId of varIds) {
-          if (!new RegExp(`\\bvariable="${escapeRegex(varId)}"`).test(doc)) {
-            doc = removeSubComponentById(doc, varId);
-          }
-        }
-        summary.push(`remove filter on ${iobj}`);
+    const embed = (name: string): string => {
+      const resolved = resolvedVars.get(name.toUpperCase())!;
+      if (!hasSubComponentId(doc, resolved.componentId)) doc = insertSubComponent(doc, resolved.subComponentXml);
+      for (const extra of resolved.extraSubComponents) {
+        if (!hasSubComponentId(doc, extra.id)) doc = insertSubComponent(doc, extra.xml);
       }
+      return resolved.componentId;
+    };
+    const selectionTypeOf = (name: string) => variableSelectionType(resolvedVars.get(name.toUpperCase())!.subComponentXml);
+    for (const op of ops) {
+      const usage: TokenUsage = op.usage === 'default' ? 'asStartValue' : 'asFilter';
+      const list = usage === 'asFilter' ? 'filter' : 'default values';
+      if (op.action === 'use_reusable_filter' || op.action === 'remove_reusable_filter') {
+        const current = locateReusableFilter(doc);
+        const released = current ? variableIdsIn(doc.slice(current.start, current.end)) : [];
+        if (op.action === 'use_reusable_filter') {
+          const filter = reusableFilters.get(op.filter_name!.trim().toUpperCase())!;
+          const provider = mainComponentProviderName(doc);
+          if (filter.provider.toUpperCase() !== provider.toUpperCase()) {
+            throw new Error(
+              `Reusable filter '${filter.name}' is defined on '${filter.provider}', the query on '${provider}'. ` +
+              `A query uses a reusable filter of its own InfoProvider only.`
+            );
+          }
+          doc = useReusableFilter(doc, filter);
+          summary.push(`use reusable filter ${filter.name} (${filter.selections.map((s) => s.infoObject).join(', ') || 'no restriction'})`);
+        } else {
+          const keep = op.keep_restrictions !== false;
+          const removed = removeReusableFilter(doc, keep);
+          doc = removed.doc;
+          summary.push(`remove reusable filter ${removed.name}${keep ? ', restrictions kept in the query' : ''}`);
+        }
+        doc = dropUnreferencedVariables(doc, released);
+        continue;
+      }
+      if (op.action === 'set_key_figure') {
+        const kyf = op.key_figure!.toUpperCase();
+        if (findKeyFigureStructure(doc)) {
+          throw new Error(
+            `The query has a key figure structure; a key figure in the filter is possible only without one. ` +
+            `Restrict the members of the structure instead.`
+          );
+        }
+        const existing = findKeyFigureFilter(doc);
+        const selection = buildKeyFigureFilter(
+          existing?.full.match(/^<Qry:selections\b[^>]*?\bid="([^"]+)"/)?.[1] ?? allocateVirtualId(doc),
+          kyf,
+          op.description ?? kyf
+        );
+        doc = existing
+          ? doc.slice(0, existing.start) + selection + doc.slice(existing.end)
+          : insertIntoFilter(doc, selection, 'key figure filter insertion');
+        summary.push(`set key figure ${kyf} in the filter`);
+        continue;
+      }
+      if (op.action === 'remove' && op.infoobject!.toUpperCase() === KYF_FILTER) {
+        const existing = findKeyFigureFilter(doc);
+        if (!existing) throw new Error('The filter has no key figure restriction.');
+        doc = doc.slice(0, existing.start) + doc.slice(existing.end);
+        summary.push('remove key figure from the filter');
+        continue;
+      }
+
+      const iobj = (op.infoobject ?? resolvedVars.get(op.variable_name!.toUpperCase())!.characteristic).toUpperCase();
+      const before = filterSelectionsOf(doc, iobj);
+      const replaced = [before.axis?.full ?? '', before.fixed?.full ?? '']
+        .flatMap((s) => s.match(TOKEN_RE) ?? [])
+        .filter((t) => tokenUsageOf(t) === usage);
+
+      if (op.action === 'remove') {
+        doc = applyFilterTokens(doc, iobj, usage, null);
+        summary.push(`remove ${list} on ${iobj}`);
+      } else {
+        const tokens: string[] = [];
+        for (const v of op.values ?? []) {
+          if (v.variable) embed(v.variable);
+          if (v.high_variable) embed(v.high_variable);
+          tokens.push(
+            op.hierarchy
+              ? buildNodeToken(v, op.hierarchy).replace('usageType="asFilter"', `usageType="${usage}"`)
+              : buildFilterToken(v, usage, variableIds)
+          );
+        }
+        if (op.variable_name) {
+          tokens.push(buildVariableToken(embed(op.variable_name), usage, {}, selectionTypeOf(op.variable_name)));
+        }
+        for (const v of op.variables ?? []) {
+          tokens.push(buildVariableToken(embed(v.name), usage, v, selectionTypeOf(v.name)));
+        }
+        if (op.node_variable) {
+          tokens.push(
+            buildNodeVariableToken(embed(op.node_variable), op.hierarchy!).replace('usageType="asFilter"', `usageType="${usage}"`)
+          );
+        }
+        doc = applyFilterTokens(doc, iobj, usage, tokens.join('\n  '));
+        if (op.hierarchy) doc = assignFilterHierarchy(doc, iobj, op.hierarchy);
+        const parts = [
+          (op.values?.length ?? 0) > 0 ? `${op.values!.length} value(s)` : '',
+          ...[op.variable_name, ...(op.variables ?? []).map((v) => v.name), op.node_variable]
+            .filter((n): n is string => !!n)
+            .map((n) => `variable ${n.toUpperCase()}`),
+        ].filter(Boolean);
+        summary.push(`set ${parts.join(', ')} on ${iobj}${usage === 'asStartValue' ? ' as default' : ''}`);
+      }
+      doc = dropUnreferencedVariables(doc, replaced.flatMap(variableIdsIn));
     }
     return doc;
   };
@@ -1182,10 +2008,14 @@ export async function bwUpdateQueryFilter(
 export interface KeyFigureRestriction {
   infoobject: string;
   values?: FilterValue[];
+  /** Variables restricting the characteristic, next to or instead of values. */
+  variables?: FilterVariableRef[];
   /** Hierarchy the values are nodes of; also the hierarchy of node_variable. */
   hierarchy?: string;
   /** Hierarchy node variable restricting the characteristic (requires hierarchy). */
   node_variable?: string;
+  /** Constant selection on this characteristic only: the restriction ignores the filter and drill-down on it. */
+  constant_selection?: boolean;
 }
 
 export interface ExceptionAggregation {
@@ -1227,19 +2057,48 @@ export interface MemberProperties {
    */
   input_mode?: 'inputReady' | 'not' | false;
   /** Disaggregation of an entered value, or false to restore the default. */
-  disaggregation?: 'copy' | 'no' | 'absolute' | false;
+  disaggregation?: 'copy' | 'no' | 'absolute' | 'delta' | false;
   /**
-   * Reference member for disaggregation "absolute", by member id or description.
-   * Resolved against the document in the same save batch, like formula operands.
+   * Member whose values give the distribution weights of "absolute" and "delta", by member
+   * id or description; the member itself for a distribution by its own values. Without it the
+   * value is distributed equally. Resolved against the document in the same save batch.
    */
   disaggregation_reference?: string;
+  /**
+   * Another member of the structure whose data decides which records are created by the
+   * disaggregation, by member id or description.
+   */
+  disaggregation_data_extension?: string;
+  /** Highlight the member's values. */
+  emphasize?: boolean;
+  /** Whether a member with child members starts expanded. */
+  node_expanded?: boolean;
+  /** Technical name of the member (unique in the query), or false to remove it. */
+  technical_name?: string | false;
+  /**
+   * Formula members of a query in symmetrical calculation mode: priority of the formula (0-999).
+   * The mode is not a switch: the backend derives it from a formula that carries an inverse
+   * formula on itself and ignores the attribute it is sent.
+   */
+  calculation_priority?: number;
   /** Constant selection on the member itself (not on its individual restrictions). */
   constant_selection?: boolean;
   /** Scaling as a power of ten (0-9, 3 = thousands), or false to restore the default. */
   scaling?: number | false;
   /** Result and single value calculation, or false to restore the default. */
   calculation?: MemberCalculation | false;
+  /** Currency translation of the member, or false to remove it. */
+  currency_conversion?: MemberConversion | false;
+  /** Unit conversion of the member, or false to remove it. */
+  unit_conversion?: MemberConversion | false;
+  /**
+   * Formula members only: which formula applies in a cell where this one meets a formula
+   * of the other structure — this one, the other one, or the default order ("none").
+   */
+  formula_collision?: (typeof FORMULA_COLLISIONS)[number];
 }
+
+export const FORMULA_COLLISIONS = ['none', 'this', 'other'] as const;
 
 export interface MemberCalculation {
   /** "Calculate results as" — one of RESULT_AS_VALUES. */
@@ -1250,7 +2109,11 @@ export interface MemberCalculation {
   apply_to_result?: boolean;
   /** Show the values cumulated. */
   cumulation?: boolean;
+  /** Direction of cumulation and of single value calculations — one of AGGR_DIRECTIONS. */
+  aggr_direction?: string;
 }
+
+export const AGGR_DIRECTIONS = ['blank', 'alongRows', 'alongColumns'] as const;
 
 /**
  * Literals of the query model for "calculate results as" (STRMEM_LAGGR, domain RRLAGGR).
@@ -1277,8 +2140,10 @@ export const SINGLE_VALUES_AS_VALUES = [
 const MEMBER_PROPERTY_KEYS = [
   'decimals', 'hidden', 'sign_inversion', 'exception_aggregation', 'description', 'input_mode',
   'disaggregation', 'disaggregation_reference', 'constant_selection', 'scaling', 'calculation',
+  'currency_conversion', 'unit_conversion', 'formula_collision', 'disaggregation_data_extension',
+  'emphasize', 'node_expanded', 'technical_name', 'calculation_priority',
 ];
-const CALCULATION_KEYS = ['result_as', 'single_values_as', 'apply_to_result', 'cumulation'];
+const CALCULATION_KEYS = ['result_as', 'single_values_as', 'apply_to_result', 'cumulation', 'aggr_direction'];
 
 /**
  * Build the Qry:calculation element. Fields not given keep the member's current value,
@@ -1304,7 +2169,12 @@ function calculationEl(memberXml: string, calc: MemberCalculation | false): stri
   const attr = (name: string) => (explicit ? current.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] : undefined);
   const child = (name: string) =>
     explicit ? current.match(new RegExp(`<Qry:${name}>([^<]*)</Qry:${name}>`))?.[1] === 'true' : undefined;
-  const aggrDirection = explicit ? current.match(/<Qry:aggrDirection>[^<]*<\/Qry:aggrDirection>/)?.[0] ?? '' : '';
+  if (calc.aggr_direction !== undefined && !(AGGR_DIRECTIONS as readonly string[]).includes(calc.aggr_direction)) {
+    throw new Error(`calculation.aggr_direction must be one of ${AGGR_DIRECTIONS.join(', ')}.`);
+  }
+  const currentDirection = explicit ? current.match(/<Qry:aggrDirection>([^<]*)<\/Qry:aggrDirection>/)?.[1] : undefined;
+  const direction = calc.aggr_direction ?? currentDirection;
+  const aggrDirection = direction === undefined ? '' : `<Qry:aggrDirection>${direction}</Qry:aggrDirection>`;
 
   const singleValuesAs = calc.single_values_as ?? attr('singleValuesAs') ?? 'blank';
   const resultAs = calc.result_as ?? attr('resultAs') ?? 'blank';
@@ -1331,7 +2201,15 @@ export interface KeyFigureOperation {
     | 'remove_member'
     | 'set_member_properties'
     | 'set_member_restrictions'
-    | 'switch_hierarchy';
+    | 'switch_hierarchy'
+    | 'duplicate_member'
+    | 'set_structure_properties';
+  /** set_structure_properties: "Standard" or "SwitchableViaVariable". */
+  visibility?: string;
+  /** set_structure_properties: whether zero suppression of the query applies to the structure. */
+  suppress_zeros?: boolean;
+  /** set_structure_properties: technical name of the structure. */
+  technical_name?: string;
   /** Hierarchy whose node restrictions are moved (switch_hierarchy). */
   from_hierarchy?: string;
   /** Hierarchy the node restrictions are moved to (switch_hierarchy). */
@@ -1402,6 +2280,7 @@ const TEXT_NODE_TO_VALUE = `<Qry:toValue internalValue="${TEXT_NODE}">
  * value in the tree) has no toValue and carries the value's internal key.
  */
 export function buildNodeToken(v: FilterValue, hierarchy: string): string {
+  const node = v.value ?? '';
   if (v.high !== undefined && v.high !== '') {
     throw new Error(`Hierarchy node '${v.value}' cannot carry a high value: a node restriction is never an interval.`);
   }
@@ -1411,9 +2290,9 @@ export function buildNodeToken(v: FilterValue, hierarchy: string): string {
   const fromDescAttr = v.description !== undefined ? ` fromValueDesc="${escapeXml(v.description)}"` : '';
   const toValue = v.value_node ? '' : `\n      ${TEXT_NODE_TO_VALUE}`;
   return `<Qry:tokens xsi:type="Qry:SelectionRange" usageType="asFilter" selectionType="nodes"${fromDescAttr} hierarchyDateTo="00000000" hierarchyDateToFlag="Blank" hierarchyName="${escapeXml(hierarchy)}" hierarchyNameFlag="Value" hierarchyVersion="" hierarchyVersionFlag="Blank" operator="Equal">
-      <Qry:fromValue internalValue="${escapeXml(v.internal_value ?? v.value)}">
+      <Qry:fromValue internalValue="${escapeXml(v.internal_value ?? node)}">
         <Qry:type>Value</Qry:type>
-        <Qry:value>${escapeXml(v.value)}</Qry:value>
+        <Qry:value>${escapeXml(node)}</Qry:value>
       </Qry:fromValue>${toValue}
     </Qry:tokens>`;
 }
@@ -1450,29 +2329,108 @@ function checkRestriction(r: KeyFigureRestriction, allowEmpty: boolean): boolean
     throw new Error('A restriction cannot target 1KYFNM: the key figure of a member is not a characteristic restriction.');
   }
   const hasValues = Array.isArray(r.values) && r.values.length > 0;
+  const hasVariables = Array.isArray(r.variables) && r.variables.length > 0;
   if (r.node_variable && !r.hierarchy) {
     throw new Error(`Restriction on '${r.infoobject}': node_variable requires the hierarchy it selects nodes of.`);
   }
-  if (!hasValues && !r.node_variable) {
+  if (!hasValues && !hasVariables && !r.node_variable) {
     if (allowEmpty) return true;
-    throw new Error(`Restriction on '${r.infoobject}' requires a non-empty values array or a node_variable.`);
+    throw new Error(`Restriction on '${r.infoobject}' requires values, variables or a node_variable.`);
   }
+  checkSelectionTokens(`Restriction on '${r.infoobject}'`, r);
   return false;
 }
 
+/** The variables of a set of restrictions, resolved: component ids, token types and definitions to embed. */
+export interface RestrictionVariables {
+  ids: Map<string, string>;
+  selectionTypes: Map<string, string>;
+  definitions: ResolvedVariable[];
+}
+
+export const NO_RESTRICTION_VARIABLES: RestrictionVariables = { ids: new Map(), selectionTypes: new Map(), definitions: [] };
+
 /**
- * Build the restriction group for one characteristic. nodeVariables maps a node
- * variable name (upper case) to the component id it is embedded under.
+ * Resolve every variable the restrictions name. A node variable must be one and sit on
+ * the restricted characteristic; a variable among the values must not be a node variable.
  */
-function buildRestrictionGroup(r: KeyFigureRestriction, nodeVariables: Map<string, string>): string {
-  const iobj = r.infoobject.toUpperCase();
-  const tokens = (r.values ?? []).map((v) => (r.hierarchy ? buildNodeToken(v, r.hierarchy) : buildFilterToken(v)));
-  if (r.node_variable) {
-    const componentId = nodeVariables.get(r.node_variable.toUpperCase());
-    if (!componentId) throw new Error(`Node variable '${r.node_variable.toUpperCase()}' was not resolved.`);
-    tokens.push(buildNodeVariableToken(componentId, r.hierarchy!));
+export async function resolveRestrictionVariables(
+  client: BwClient,
+  restrictions: KeyFigureRestriction[]
+): Promise<RestrictionVariables> {
+  const out: RestrictionVariables = { ids: new Map(), selectionTypes: new Map(), definitions: [] };
+  const resolved = new Map<string, ResolvedVariable>();
+  const resolve = async (raw: string): Promise<ResolvedVariable> => {
+    const name = raw.toUpperCase();
+    let v = resolved.get(name);
+    if (!v) {
+      v = await resolveVariable(client, name);
+      resolved.set(name, v);
+      out.ids.set(name, v.componentId);
+      out.selectionTypes.set(name, variableSelectionType(v.subComponentXml));
+      out.definitions.push(v);
+    }
+    return v;
+  };
+  for (const r of restrictions) {
+    const iobj = r.infoobject.toUpperCase();
+    if (r.node_variable) {
+      const name = r.node_variable.toUpperCase();
+      const v = await resolve(name);
+      if (out.selectionTypes.get(name) !== 'nodes') {
+        throw new Error(`Variable '${name}' is not a hierarchy node variable; node_variable needs one.`);
+      }
+      if (v.characteristic !== iobj) {
+        throw new Error(`Variable '${name}' is defined on '${v.characteristic}', not on '${iobj}'.`);
+      }
+    }
+    const refs = [
+      ...(r.variables ?? []).map((ref) => ({ name: ref.name, exclude: ref.exclude })),
+      ...(r.values ?? []).flatMap((v) => [v.variable, v.high_variable]).filter((n): n is string => !!n).map((n) => ({ name: n, exclude: false })),
+    ];
+    for (const ref of refs) {
+      const name = ref.name.toUpperCase();
+      await resolve(name);
+      const selectionType = out.selectionTypes.get(name);
+      if (selectionType === 'nodes') {
+        throw new Error(`Variable '${name}' is a hierarchy node variable; pass it as node_variable with its hierarchy.`);
+      }
+      if (ref.exclude && selectionType === 'table') {
+        throw new Error(`Variable '${name}' is a precalculated value set and cannot be excluded.`);
+      }
+    }
   }
-  return `<Qry:groups infoObject="${iobj}">
+  return out;
+}
+
+/** Embed the definitions of resolved variables that the document does not hold yet. */
+export function embedVariableDefinitions(doc: string, definitions: ResolvedVariable[]): string {
+  for (const v of definitions) {
+    if (!hasSubComponentId(doc, v.componentId)) doc = insertSubComponent(doc, v.subComponentXml);
+    for (const extra of v.extraSubComponents) {
+      if (!hasSubComponentId(doc, extra.id)) doc = insertSubComponent(doc, extra.xml);
+    }
+  }
+  return doc;
+}
+
+/** Build the restriction group for one characteristic from its values and resolved variables. */
+function buildRestrictionGroup(r: KeyFigureRestriction, variables: RestrictionVariables): string {
+  const iobj = r.infoobject.toUpperCase();
+  const idOf = (raw: string): string => {
+    const id = variables.ids.get(raw.toUpperCase());
+    if (!id) throw new Error(`Variable '${raw.toUpperCase()}' was not resolved.`);
+    return id;
+  };
+  const tokens = (r.values ?? []).map((v) =>
+    r.hierarchy ? buildNodeToken(v, r.hierarchy) : buildFilterToken(v, 'asFilter', variables.ids)
+  );
+  for (const ref of r.variables ?? []) {
+    tokens.push(buildVariableToken(idOf(ref.name), 'asFilter', ref, variables.selectionTypes.get(ref.name.toUpperCase())));
+  }
+  if (r.node_variable) tokens.push(buildNodeVariableToken(idOf(r.node_variable), r.hierarchy!));
+  const constant = r.constant_selection ? ' constantSelection="true"' : '';
+  return `<Qry:groups infoObject="${iobj}"${constant}>
     ${tokens.join('\n    ')}
   </Qry:groups>`;
 }
@@ -1480,13 +2438,13 @@ function buildRestrictionGroup(r: KeyFigureRestriction, nodeVariables: Map<strin
 /** Build the additional restriction groups (one per characteristic) for a member. */
 export function buildRestrictionGroups(
   restrictions: KeyFigureRestriction[] | undefined,
-  nodeVariables: Map<string, string> = new Map()
+  variables: RestrictionVariables = NO_RESTRICTION_VARIABLES
 ): string {
   if (!restrictions || restrictions.length === 0) return '';
   return restrictions
     .map((r) => {
       checkRestriction(r, false);
-      return `  ${buildRestrictionGroup(r, nodeVariables)}\n`;
+      return `  ${buildRestrictionGroup(r, variables)}\n`;
     })
     .join('');
 }
@@ -1661,30 +2619,8 @@ export function switchHierarchyInXml(
   return { xml: out, count };
 }
 
-/**
- * Check hierarchies and nodes before the save. The backend stores an unknown node
- * without a word and saves an unknown hierarchy as an inconsistent query, so both
- * are refused here. The hierarchy is read the way the query editor reads it, which
- * also tells a text node from a value node and gives a value's internal key. A node
- * given without a description takes the node's text, as the modeling tools do. When
- * the hierarchy cannot be read at all, the check is skipped and the backend's own
- * check is left. Returns the target nodes of the hierarchy switches.
- */
-async function checkHierarchyNodes(
-  client: BwClient,
-  queryName: string,
-  kind: StructureKind,
-  ops: KeyFigureOperation[]
-): Promise<Map<KeyFigureOperation, SwitchTargetLookup>> {
-  const switchTargets = new Map<KeyFigureOperation, SwitchTargetLookup>();
-  const switches = ops.filter((op) => op.action === 'switch_hierarchy');
-  const hasNodes = ops.some((op) => (op.restrictions ?? []).some((r) => r.hierarchy && (r.values ?? []).length > 0));
-  if (switches.length === 0 && !hasNodes) return switchTargets;
-
-  const { body } = await client.get(`/sap/bw/modeling/query/${bwSeg(queryName.toLowerCase())}/a`, queryAccept());
-  const doc = stripCheckMarkers(body);
-  const provider = doc.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/)?.[1] ?? '';
-
+/** Reads hierarchies in the context of a provider and resolves the nodes restrictions name. */
+function hierarchyNodeResolver(client: BwClient, provider: string) {
   const cache = new Map<string, QueryHierarchyIndex | null>();
   const key = (cha: string, hierarchy: string) => `${cha}|${hierarchy.toUpperCase()}`;
   const nodesOf = async (cha: string, hierarchy: string): Promise<QueryHierarchyIndex | null> => {
@@ -1727,9 +2663,8 @@ async function checkHierarchyNodes(
     if (!row) throw new Error(`${where} has no node '${node}'.`);
     return row;
   };
-
-  for (const op of ops) {
-    for (const r of op.restrictions ?? []) {
+  const resolve = async (restrictions: KeyFigureRestriction[]): Promise<void> => {
+    for (const r of restrictions) {
       if (!r.hierarchy) continue;
       const cha = r.infoobject.toUpperCase();
       const nodes = await nodesOf(cha, r.hierarchy);
@@ -1739,14 +2674,56 @@ async function checkHierarchyNodes(
         continue;
       }
       for (const v of r.values ?? []) {
-        const row = checkNode(nodes, cha, r.hierarchy, v.value, v.node_type);
+        const row = checkNode(nodes, cha, r.hierarchy, v.value ?? '', v.node_type);
         v.value = row.name;
         v.internal_value = row.internal;
         v.value_node = !row.textNode;
         if (v.description === undefined && row.text) v.description = row.text;
       }
     }
-  }
+  };
+  return { cache, key, nodesOf, resolve };
+}
+
+/**
+ * Check the hierarchy nodes of restrictions against the provider and complete them in place:
+ * external name, internal key, node kind and, where none is given, the node text.
+ */
+export async function resolveRestrictionNodes(
+  client: BwClient,
+  provider: string,
+  restrictions: KeyFigureRestriction[]
+): Promise<void> {
+  await hierarchyNodeResolver(client, provider).resolve(restrictions);
+}
+
+/**
+ * Check hierarchies and nodes before the save. The backend stores an unknown node
+ * without a word and saves an unknown hierarchy as an inconsistent query, so both
+ * are refused here. The hierarchy is read the way the query editor reads it, which
+ * also tells a text node from a value node and gives a value's internal key. A node
+ * given without a description takes the node's text, as the modeling tools do. When
+ * the hierarchy cannot be read at all, the check is skipped and the backend's own
+ * check is left. Returns the target nodes of the hierarchy switches.
+ */
+async function checkHierarchyNodes(
+  client: BwClient,
+  queryName: string,
+  kind: StructureKind,
+  ops: KeyFigureOperation[]
+): Promise<Map<KeyFigureOperation, SwitchTargetLookup>> {
+  const switchTargets = new Map<KeyFigureOperation, SwitchTargetLookup>();
+  const switches = ops.filter((op) => op.action === 'switch_hierarchy');
+  const hasNodes = ops.some((op) => (op.restrictions ?? []).some((r) => r.hierarchy && (r.values ?? []).length > 0));
+  if (switches.length === 0 && !hasNodes) return switchTargets;
+
+  const { body } = await client.get(`/sap/bw/modeling/query/${bwSeg(queryName.toLowerCase())}/a`, queryAccept());
+  const doc = stripCheckMarkers(body);
+  const provider = doc.match(/<Qry:mainComponent\b[^>]*?\bproviderName="([^"]+)"/)?.[1] ?? '';
+
+  const { cache, key, nodesOf, resolve } = hierarchyNodeResolver(client, provider);
+
+  for (const op of ops) await resolve(op.restrictions ?? []);
 
   for (const op of switches) {
     const to = op.to_hierarchy!;
@@ -1792,26 +2769,26 @@ async function checkHierarchyNodes(
 }
 
 /** Build a selection member of a characteristic structure, the form the modeling tools write. */
-function buildSelectionMember(
+export function buildSelectionMember(
   vid: string,
   descEsc: string,
   restrictions: KeyFigureRestriction[],
-  nodeVariables: Map<string, string>
+  variables: RestrictionVariables
 ): string {
   const first = restrictions[0];
   let hint: string;
-  if (first.values && first.values.length > 0) {
+  if (first.values && first.values.length > 0 && first.values[0].value !== undefined) {
     hint = `<Qry:type>Value</Qry:type>\n    <Qry:value>${escapeXml(first.values[0].value)}</Qry:value>`;
   } else {
-    const name = first.node_variable!.toUpperCase();
-    hint = `<Qry:type>VariableCIN</Qry:type>\n    <Qry:value>${escapeXml(name)}</Qry:value>\n    <Qry:variable>${nodeVariables.get(name)}</Qry:variable>`;
+    const name = (first.values?.[0]?.variable ?? first.variables?.[0]?.name ?? first.node_variable!).toUpperCase();
+    hint = `<Qry:type>VariableCIN</Qry:type>\n    <Qry:value>${escapeXml(name)}</Qry:value>\n    <Qry:variable>${variables.ids.get(name)}</Qry:variable>`;
   }
   return `<Qry:members xsi:type="Qry:MemberSelection" id="${vid}">
   ${descriptionEl(descEsc, true)}
   <Qry:defaultHint>
     ${hint}
   </Qry:defaultHint>
-${buildRestrictionGroups(restrictions, nodeVariables)}</Qry:members>`;
+${buildRestrictionGroups(restrictions, variables)}</Qry:members>`;
 }
 
 /** Build a basic key figure member (MemberSelection with a keyFigure SelectionRange). */
@@ -1912,6 +2889,7 @@ export function excAggEl(ea: ExceptionAggregation | false | undefined): string {
 const MEMBER_ELEMENT_ORDER = [
   'defaultHint',
   'description',
+  'mapName',
   'calculation',
   'emphasize',
   'nodeExpanded',
@@ -1980,7 +2958,7 @@ export function setMemberChildElement(memberXml: string, tag: string, newXml: st
 }
 
 const INPUT_MODES = ['inputReady', 'not'];
-const DISAGGREGATIONS = ['copy', 'no', 'absolute'];
+const DISAGGREGATIONS = ['copy', 'no', 'absolute', 'delta'];
 
 /**
  * Resolve a single reference that may be given as either a member id or a member
@@ -2026,19 +3004,43 @@ export function planningEl(memberXml: string, props: MemberProperties, doc: stri
     if (props.disaggregation === false) {
       disaggXml = '<Qry:disaggregation default="true"/>';
     } else if (DISAGGREGATIONS.includes(props.disaggregation)) {
-      let refAttr = '';
-      if (props.disaggregation_reference !== undefined) {
-        if (props.disaggregation !== 'absolute') {
-          throw new Error('disaggregation_reference is only meaningful with disaggregation "absolute".');
+      const ownId = memberXml.slice(0, memberXml.indexOf('>')).match(/\bid="([^"]*)"/)?.[1];
+      const ownDescription = memberIdentity(memberXml).description;
+      const resolve = (key: 'disaggregation_reference' | 'disaggregation_data_extension'): string | undefined => {
+        const ref = props[key];
+        if (ref === undefined) return undefined;
+        if (key === 'disaggregation_reference' && props.disaggregation !== 'absolute' && props.disaggregation !== 'delta') {
+          throw new Error('disaggregation_reference is only meaningful with disaggregation "absolute" or "delta".');
         }
-        refAttr = ` reference="${resolveMemberReference(doc, props.disaggregation_reference, 'disaggregation_reference')}"`;
+        if (props.disaggregation === 'no') throw new Error(`${key} needs a disaggregation other than "no".`);
+        // A member being added is not in the document yet, so a reference to itself is settled here.
+        if (ownId !== undefined && (ref === ownId || ref === ownDescription)) return ownId;
+        return resolveMemberReference(doc, ref, key);
+      };
+      const reference = resolve('disaggregation_reference');
+      const dataExtension = resolve('disaggregation_data_extension');
+      if (dataExtension !== undefined) {
+        if (dataExtension === ownId) {
+          throw new Error('disaggregation_data_extension must name another member of the structure.');
+        }
+        if (reference !== undefined && reference !== ownId) {
+          throw new Error(
+            'disaggregation_data_extension cannot be combined with a disaggregation_reference to another member: ' +
+              'the backend then replaces the reference by the member itself.'
+          );
+        }
+        if (!/<Qry:inputMode\b[^>]*\btype="inputReady"/.test(inputModeXml)) {
+          throw new Error('disaggregation_data_extension applies to an input-ready member (input_mode "inputReady").');
+        }
       }
-      disaggXml = `<Qry:disaggregation default="false" type="${props.disaggregation}"${refAttr}/>`;
+      const refAttr = reference === undefined ? '' : ` reference="${reference}"`;
+      const dataAttr = dataExtension === undefined ? '' : ` dataReference="${dataExtension}"`;
+      disaggXml = `<Qry:disaggregation default="false" type="${props.disaggregation}"${refAttr}${dataAttr}/>`;
     } else {
       throw new Error(`disaggregation must be one of ${DISAGGREGATIONS.join(', ')}, or false.`);
     }
-  } else if (props.disaggregation_reference !== undefined) {
-    throw new Error('disaggregation_reference requires disaggregation to be set as well.');
+  } else if (props.disaggregation_reference !== undefined || props.disaggregation_data_extension !== undefined) {
+    throw new Error('disaggregation_reference and disaggregation_data_extension require disaggregation to be set as well.');
   }
 
   return `<Qry:planning>${inputModeXml}${disaggXml}</Qry:planning>`;
@@ -2076,13 +3078,20 @@ function isSelectionMember(memberXml: string): boolean {
 }
 
 /** Apply a MemberProperties object to a member XML string (each field replaces its element). */
-export function applyMemberProperties(memberXml: string, props: MemberProperties, doc: string): string {
+export function applyMemberProperties(memberXml: string, props: MemberProperties, doc: string, conversions?: Map<string, string>): string {
   // An unknown key would otherwise be dropped while the save still reports success.
   const unknown = Object.keys(props).filter((k) => !MEMBER_PROPERTY_KEYS.includes(k));
   if (unknown.length > 0) {
     throw new Error(`Unknown member propert${unknown.length > 1 ? 'ies' : 'y'}: ${unknown.join(', ')}. Known: ${MEMBER_PROPERTY_KEYS.join(', ')}.`);
   }
   let out = memberXml;
+  for (const kind of ['currency', 'unit'] as const) {
+    const spec = props[`${kind}_conversion`];
+    if (spec === undefined) continue;
+    const element = spec === false ? conversionElement(kind, false) : conversions?.get(conversionKey(kind, spec));
+    if (!element) throw new Error(`${kind}_conversion can be set on the members of a query structure only.`);
+    out = setMemberChildElement(out, `${kind}Conversion`, element);
+  }
   if (props.scaling !== undefined) {
     if (props.scaling === false) {
       out = setMemberChildElement(out, 'scaling', '<Qry:scaling default="true"/>');
@@ -2125,14 +3134,78 @@ export function applyMemberProperties(memberXml: string, props: MemberProperties
   if (
     props.input_mode !== undefined ||
     props.disaggregation !== undefined ||
-    props.disaggregation_reference !== undefined
+    props.disaggregation_reference !== undefined ||
+    props.disaggregation_data_extension !== undefined
   ) {
     out = setMemberChildElement(out, 'planning', planningEl(out, props, doc));
   }
   if (props.constant_selection !== undefined) {
     out = setMemberAttribute(out, 'constSelection', props.constant_selection ? 'true' : 'false');
   }
+  if (props.formula_collision !== undefined) {
+    if (!FORMULA_COLLISIONS.includes(props.formula_collision)) {
+      throw new Error(`formula_collision must be one of ${FORMULA_COLLISIONS.join(', ')}.`);
+    }
+    if (isSelectionMember(out)) throw new Error('formula_collision applies to a formula member only.');
+    out = setMemberAttribute(out, 'formulaCollision', props.formula_collision);
+  }
+  if (props.emphasize !== undefined) {
+    out = setMemberChildElement(out, 'emphasize', `<Qry:emphasize default="false" emphasize="${props.emphasize ? 'true' : 'false'}"/>`);
+  }
+  if (props.node_expanded !== undefined) {
+    if (out.indexOf('<Qry:childMembers', out.indexOf('>')) < 0) {
+      throw new Error('node_expanded applies to a member that has child members.');
+    }
+    out = setMemberAttribute(out, 'drillStateExec', props.node_expanded ? 'NodeExpanded' : 'NodeCollapsed');
+    out = setMemberChildElement(out, 'nodeExpanded', `<Qry:nodeExpanded>${props.node_expanded ? 'true' : 'false'}</Qry:nodeExpanded>`);
+  }
+  if (props.technical_name !== undefined) {
+    out = setMemberTechnicalName(out, props.technical_name, doc);
+  }
+  if (props.calculation_priority !== undefined) {
+    if (!Number.isInteger(props.calculation_priority) || props.calculation_priority < 0 || props.calculation_priority > 999) {
+      throw new Error('calculation_priority must be an integer between 0 and 999.');
+    }
+    if (isSelectionMember(out)) throw new Error('calculation_priority applies to a formula member only.');
+    // The mode is derived on save, so a formula that gets its inverse on itself in this call counts too.
+    const ownId = out.slice(0, out.indexOf('>')).match(/\bid="([^"]*)"/)?.[1] ?? '';
+    const inverseOnItself = new RegExp(`<Qry:childFormulas\\b[^>]*\\bmember="${escapeRegex(ownId)}"`).test(out);
+    if (!inverseOnItself && !/<Qry:planning\b[^>]*\ssymmetrical="true"/.test(doc)) {
+      throw new Error(
+        'calculation_priority takes effect in the symmetrical calculation mode of a query only. The backend ' +
+          'derives that mode from an input-ready formula with an inverse formula on itself (inverse.target = the formula).'
+      );
+    }
+    out = setMemberAttribute(out, 'calcNote', String(props.calculation_priority));
+  }
   return out;
+}
+
+/**
+ * Technical names follow the rule of the modeling tools (upper case letters, digits,
+ * underscore and slash, at most 30 characters). The backend cuts a longer name off and
+ * stores any character, and it saves a name used twice with a message only.
+ */
+export function normalizeMemberTechnicalName(raw: string): string {
+  const name = raw.trim().toUpperCase();
+  if (!/^[A-Z0-9_/]{1,30}$/.test(name)) {
+    throw new Error(`technical_name '${raw}' must consist of letters, digits, "_" and "/" and have at most 30 characters.`);
+  }
+  return name;
+}
+
+function setMemberTechnicalName(memberXml: string, technicalName: string | false, doc: string): string {
+  const ownEnd = memberOwnContentEnd(memberXml);
+  const own = memberXml.slice(0, ownEnd);
+  const existing = /\s*<Qry:mapName>([^<]*)<\/Qry:mapName>/.exec(own);
+  if (technicalName === false || technicalName === '') {
+    return existing ? own.slice(0, existing.index) + own.slice(existing.index + existing[0].length) + memberXml.slice(ownEnd) : memberXml;
+  }
+  const name = normalizeMemberTechnicalName(technicalName);
+  if (existing?.[1] !== name && doc.includes(`<Qry:mapName>${name}</Qry:mapName>`)) {
+    throw new Error(`technical_name '${name}' is already used in this component; technical names are unique.`);
+  }
+  return setMemberChildElement(memberXml, 'mapName', `<Qry:mapName>${name}</Qry:mapName>`);
 }
 
 export interface MatchedMember {
@@ -2211,6 +3284,212 @@ export function walkMembers(xml: string, base = 0, parentId?: string): MatchedMe
     out.push(...walkMembers(el.full.slice(innerStart, innerEnd), base + el.start + innerStart, id));
   }
   return out;
+}
+
+/**
+ * Copy a member element, with everything nested in it, under fresh virtual ids. References
+ * inside the copy to a member that was copied along (a formula operand, the target of an
+ * inverse formula) follow to the copy; references to members outside stay as they are.
+ */
+export function copyMemberElement(memberXml: string, doc: string): { xml: string; id: string; count: number } {
+  const tag = memberXml.match(/^<Qry:(members|childMembers|childFormulas)\b/)?.[1];
+  if (!tag) throw new Error('Not a member element.');
+  const selfId = memberIdentity(memberXml).id;
+  const inner = memberXml.endsWith('/>')
+    ? ''
+    : memberXml.slice(memberXml.indexOf('>') + 1, memberXml.length - `</Qry:${tag}>`.length);
+  const ids = [selfId, ...walkMembers(inner).map((m) => m.id)].filter((id) => id !== '');
+  let next = Number(allocateVirtualId(doc + memberXml).slice('!VIRTUAL-'.length));
+  let xml = memberXml;
+  let copyId = '';
+  for (const old of ids) {
+    const fresh = `!VIRTUAL-${next++}`;
+    if (old === selfId) copyId = fresh;
+    xml = xml.split(`"${old}"`).join(`"${fresh}"`).split(`>${old}<`).join(`>${fresh}<`);
+  }
+  return { xml, id: copyId, count: ids.length };
+}
+
+export const STRUCTURE_VISIBILITIES = ['Standard', 'SwitchableViaVariable'];
+
+export interface StructureSettings {
+  /** "Standard", or "SwitchableViaVariable": the members shown are chosen at runtime. */
+  visibility?: string;
+  /** Whether zero suppression of the query applies to this structure. */
+  suppress_zeros?: boolean;
+  /**
+   * Technical name of a structure local to a query. It can be changed but not removed: the
+   * backend keeps the name it has when the element is sent empty or left out.
+   */
+  technical_name?: string;
+}
+
+/**
+ * Set the display settings of a structure on its element — the main component of a
+ * reusable structure, or the rows / columns element of a structure local to a query.
+ */
+export function applyStructureSettings(element: string, settings: StructureSettings): string {
+  const openEnd = element.indexOf('>');
+  let open = element.slice(0, openEnd);
+  let rest = element.slice(openEnd);
+  if (settings.suppress_zeros !== undefined) {
+    const value = settings.suppress_zeros ? 'true' : 'false';
+    open = /\bsuppressZeros="[^"]*"/.test(open)
+      ? open.replace(/\bsuppressZeros="[^"]*"/, `suppressZeros="${value}"`)
+      : `${open.replace(/\/$/, '')} suppressZeros="${value}"${open.endsWith('/') ? '/' : ''}`;
+  }
+  const insertOwn = (xml: string): void => {
+    const at = rest.search(/<Qry:(?:variable|members)\b/);
+    const closing = rest.lastIndexOf('</Qry:');
+    const offset = at >= 0 ? at : closing;
+    if (offset < 0) throw new Error('The structure element is empty and cannot take display settings.');
+    rest = rest.slice(0, offset) + xml + rest.slice(offset);
+  };
+  if (settings.visibility !== undefined) {
+    const literal = settingLiteral('visibility', settings.visibility, STRUCTURE_VISIBILITIES);
+    const el = `<Qry:visibility>${literal}</Qry:visibility>`;
+    if (/<Qry:visibility>[^<]*<\/Qry:visibility>/.test(rest)) rest = rest.replace(/<Qry:visibility>[^<]*<\/Qry:visibility>/, el);
+    else if (/<Qry:visibility\/>/.test(rest)) rest = rest.replace(/<Qry:visibility\/>/, el);
+    else insertOwn(el);
+  }
+  if (settings.technical_name !== undefined) {
+    const existing = /<Qry:mapName>[^<]*<\/Qry:mapName>/.exec(rest.slice(0, Math.max(0, rest.search(/<Qry:members\b/)) || rest.length));
+    if (typeof settings.technical_name !== 'string') {
+      throw new Error('technical_name of a structure must be a name: once set it can be changed, not removed.');
+    }
+    const el = `<Qry:mapName>${normalizeMemberTechnicalName(settings.technical_name)}</Qry:mapName>`;
+    if (existing) rest = rest.slice(0, existing.index) + el + rest.slice(existing.index + existing[0].length);
+    else if (/<Qry:visibility\b/.test(rest)) rest = rest.replace(/<Qry:visibility\b/, `${el}<Qry:visibility`);
+    else insertOwn(el);
+  }
+  return open + rest;
+}
+
+/** What identifies a member across two versions of a structure: what it shows and its text. */
+function memberSignature(full: string): string {
+  const own = full.slice(0, memberOwnContentEnd(full));
+  const hint = own.match(/<Qry:defaultHint\b[^>]*>([\s\S]*?)<\/Qry:defaultHint>/)?.[1] ?? '';
+  const type = hint.match(/<Qry:type>([^<]*)<\/Qry:type>/)?.[1] ?? '';
+  const value = hint.match(/<Qry:value>([^<]*)<\/Qry:value>/)?.[1] ?? '';
+  return `${type}:${value}:${memberIdentity(full).description}`;
+}
+
+/** The members of a structure element in document order, nested ones included. */
+function structureElementMembers(element: string): MatchedMember[] {
+  if (element.endsWith('/>')) return [];
+  const inner = element.slice(element.indexOf('>') + 1, element.lastIndexOf('</Qry:'));
+  return walkMembers(inner);
+}
+
+/** Replace ids throughout the document, wherever they are quoted or stand as an element value. */
+export function remapIds(doc: string, ids: Map<string, string>): string {
+  let out = doc;
+  for (const [from, to] of ids) {
+    if (from === to) continue;
+    out = out.split(`"${from}"`).join(`"${to}"`).split(`>${from}<`).join(`>${to}<`);
+  }
+  return out;
+}
+
+/** Remove the subComponents among the candidates that nothing in the document names any more. */
+function dropUnreferencedComponents(doc: string, candidateIds: Iterable<string>): string {
+  let out = doc;
+  for (const id of new Set(candidateIds)) {
+    if (!hasSubComponentId(out, id)) continue;
+    const without = removeSubComponentById(out, id);
+    if (!without.includes(`"${id}"`) && !without.includes(`>${id}<`)) out = without;
+  }
+  return out;
+}
+
+/** Ids of the embedded components a fragment names. */
+function componentIdsIn(doc: string, fragment: string): string[] {
+  const ids: string[] = [];
+  for (const m of doc.matchAll(/<Qry:subComponents\b[^>]*?\bid="([^"]+)"/g)) {
+    if (fragment.includes(`"${m[1]}"`) || fragment.includes(`>${m[1]}<`)) ids.push(m[1]);
+  }
+  return ids;
+}
+
+/**
+ * Turn a reusable structure the query embeds into a structure of the query's own. The
+ * structure and its members get new ids, and everything in the query that named a
+ * member (formulas, cells, exceptions, conditions) follows; the reusable structure
+ * itself stays as it is.
+ */
+export function dereferenceStructure(doc: string, hit: StructureHit): string {
+  const openEnd = hit.element.indexOf('>');
+  const open = hit.element.slice(0, openEnd);
+  if (!/\breusable="true"/.test(open) || !hit.id) {
+    throw new Error('dereference_structure: the structure is already local to the query.');
+  }
+  const ids = new Map<string, string>();
+  let next = Number(allocateVirtualId(doc).slice('!VIRTUAL-'.length));
+  for (const id of [hit.id, ...structureElementMembers(hit.element).map((m) => m.id)]) {
+    if (id !== '' && !ids.has(id)) ids.set(id, `!VIRTUAL-${next++}`);
+  }
+  let rest = hit.element.slice(openEnd);
+  const firstMember = rest.search(/<Qry:members\b/);
+  const head = (firstMember >= 0 ? rest.slice(0, firstMember) : rest).replace(
+    /<Qry:entityProperties\b[^>]*?(?:\/>|>[\s\S]*?<\/Qry:entityProperties>)/,
+    ''
+  );
+  rest = head + (firstMember >= 0 ? rest.slice(firstMember) : '');
+  const local = open.replace(/\breusable="true"/, 'reusable="false"') + rest;
+  return remapIds(doc.slice(0, hit.start) + local + doc.slice(hit.end), ids);
+}
+
+/**
+ * Put a reusable structure in the place of a structure of the query. Members are paired
+ * by position when both hold the same number, otherwise by what they show and their
+ * text; what named an old member then names its counterpart. An old member without a
+ * counterpart is acceptable only while nothing else in the query names it.
+ */
+export function replaceStructure(doc: string, hit: StructureHit, resolved: ResolvedStructure): string {
+  if (hit.id === resolved.structureId) {
+    throw new Error(`replace_structure: the query already uses structure '${resolved.technicalName}' there.`);
+  }
+  if (findContainerByStructureId(doc, resolved.structureId)) {
+    throw new Error(`replace_structure: structure '${resolved.technicalName}' is already present in the query layout.`);
+  }
+  const container = resolved.containerXml
+    .replace(/^<Qry:(?:rows|columns)\b/, `<Qry:${hit.container}`)
+    .replace(/<\/Qry:(?:rows|columns)>$/, `</Qry:${hit.container}>`);
+  const oldMembers = structureElementMembers(hit.element);
+  const newMembers = structureElementMembers(container);
+  const ids = new Map<string, string>();
+  if (hit.id) ids.set(hit.id, resolved.structureId);
+  const taken = new Set<string>();
+  const unmatched: MatchedMember[] = [];
+  oldMembers.forEach((old, idx) => {
+    const samePlace = oldMembers.length === newMembers.length ? newMembers[idx] : undefined;
+    const signature = memberSignature(old.full);
+    const counterpart =
+      samePlace && memberSignature(samePlace.full) === signature
+        ? samePlace
+        : newMembers.find((m) => !taken.has(m.id) && memberSignature(m.full) === signature);
+    if (!counterpart) {
+      unmatched.push(old);
+      return;
+    }
+    taken.add(counterpart.id);
+    ids.set(old.id, counterpart.id);
+  });
+  const outside = doc.slice(0, hit.start) + doc.slice(hit.end);
+  const blocking = unmatched.filter((m) => outside.includes(`"${m.id}"`) || outside.includes(`>${m.id}<`));
+  if (blocking.length > 0) {
+    throw new Error(
+      `replace_structure: structure '${resolved.technicalName}' has no member matching ` +
+        `${blocking.map((m) => `${m.id} (${m.description})`).join('; ')}, and the query still uses ` +
+        `${blocking.length === 1 ? 'it' : 'them'} in a formula, cell, exception or condition. A member matches by what it shows and its text.`
+    );
+  }
+  const candidates = componentIdsIn(doc, hit.element);
+  let out = remapIds(doc.slice(0, hit.start) + container + doc.slice(hit.end), ids);
+  for (const extra of resolved.extraSubComponents) {
+    if (!hasSubComponentId(out, extra.id)) out = insertSubComponent(out, extra.xml);
+  }
+  return dropUnreferencedComponents(out, candidates);
 }
 
 /**
@@ -2294,7 +3573,7 @@ export const FORMULA_OPERATOR_ARITY: Record<string, [number, number]> = {
   '%CT': [1, 1], '%GT': [1, 1], '%RT': [1, 1], '%XT': [1, 1], '%YT': [1, 1],
   // data functions
   COUNT: [1, 1], DELTA: [1, 1], NDIV0: [1, 1], NODIM: [1, 1], NOERR: [1, 1], FIX: [1, 1],
-  DATE: [1, 1], TIME: [1, 1], CMR: [1, 1],
+  DATE: [1, 1], TIME: [1, 1], CMR: [1, 1], LEAF: [1, 1], SCAL: [1, 1], VECT: [1, 1],
   SUMCT: [1, 1], SUMGT: [1, 1], SUMRT: [1, 1], SUMXT: [1, 1], SUMYT: [1, 1],
   // trigonometric (unary)
   SIN: [1, 1], COS: [1, 1], TAN: [1, 1], SINH: [1, 1], COSH: [1, 1], TANH: [1, 1],
@@ -2304,6 +3583,8 @@ export const FORMULA_OPERATOR_ARITY: Record<string, [number, number]> = {
   '<': [2, 2], '<=': [2, 2], '<>': [2, 2], '==': [2, 2], '>': [2, 2], '>=': [2, 2], '=': [2, 2],
   IF: [3, 3],
 };
+
+const CONSTANT_ONLY_OPERATORS = ['SCAL', 'VECT'];
 
 /** Technical names (uppercased, deduplicated) of every variable operand in a formula tree. */
 export function collectFormulaVariables(node: FormulaNode | undefined, into: Set<string> = new Set()): Set<string> {
@@ -2317,9 +3598,13 @@ export function collectFormulaVariables(node: FormulaNode | undefined, into: Set
   return into;
 }
 
-/** Only a formula variable stands for a number; a characteristic variable has no value to compute with. */
-export function assertFormulaVariable(nameUpper: string, infoObject: string | undefined): void {
-  if (infoObject !== '1FORMULA') {
+/**
+ * Only a formula variable stands for a number; a characteristic variable has no value to compute
+ * with. A formula variable by replacement path sits on its reference characteristic, so its
+ * definition decides where the InfoObject does not.
+ */
+export function assertFormulaVariable(nameUpper: string, infoObject: string | undefined, definition = ''): void {
+  if (infoObject !== '1FORMULA' && !definition.includes('<Qry:type>Formula</Qry:type>')) {
     throw new Error(
       `Variable '${nameUpper}' is a characteristic variable (on ${infoObject ?? 'an unknown InfoObject'}); ` +
         'only a formula variable can be a formula operand.'
@@ -2361,16 +3646,6 @@ export function renderFormulaNode(
     const rawCode = String(node['code'] ?? '');
     if (!rawCode) throw new Error('Formula operator node requires a code.');
     const code = rawCode.toUpperCase();
-    if (code === 'LEAF') {
-      // BW encodes LEAF as a dedicated nullary token, not a prefix operator. Emitting it
-      // as a zero-child prefix operator makes the generator report the calculation function
-      // as blank ("Berechnungsfunktion nicht unterstützt", HTTP 500) and saves the query
-      // inconsistent. Reject client-side until a dedicated LEAF token is implemented.
-      throw new Error(
-        "Formula operator 'LEAF' is not supported by add_formula: BW requires a dedicated " +
-        'nullary token encoding, and a zero-operand prefix operator is rejected by the query generator.'
-      );
-    }
     const operands = Array.isArray(node['operands']) ? (node['operands'] as FormulaNode[]) : [];
     const arity = FORMULA_OPERATOR_ARITY[code];
     if (arity) {
@@ -2383,6 +3658,10 @@ export function renderFormulaNode(
       }
     } else if (operands.length === 0) {
       throw new Error(`Formula operator '${code}' requires at least one operand.`);
+    }
+    // The query generator refuses any other operand, and the query is saved inconsistent all the same.
+    if (CONSTANT_ONLY_OPERATORS.includes(code) && operands[0]?.['type'] !== 'constant') {
+      throw new Error(`Formula operator '${code}' takes a constant as its operand.`);
     }
     const xsiType = ['+', '-', '*', '/'].includes(code) ? 'Qry:FormulaInfixOperator' : 'Qry:FormulaPrefixOperator';
     const children = operands.map((o) => renderFormulaNode(o, doc, 'Qry:childToken', operand, kind)).join('');
@@ -2470,7 +3749,7 @@ export function renderFormulaNode(
  * traced order (see payloads/trace_20260710.log). exceptionAggregation starts empty
  * and is filled in later if requested.
  */
-function buildFormulaMember(vid: string, descEsc: string, formulaXml: string): string {
+export function buildFormulaMember(vid: string, descEsc: string, formulaXml: string): string {
   return `<Qry:members xsi:type="Qry:MemberFormula" id="${vid}">
   ${descriptionEl(descEsc, true)}
   <Qry:defaultHint>
@@ -2554,7 +3833,8 @@ function withInverseFormula(memberXml: string, inverseXml: string, targetId: str
   const innerStart = memberXml.indexOf('>') + 1;
   const inner = memberXml.slice(innerStart, memberXml.length - closeTag.length);
   const existing = findDirectMemberElements(inner).find(
-    (c) => c.tag === 'childFormulas' && new RegExp(`\\bmember="${escapeRegex(targetId)}"`).test(c.full)
+    // The opening tag only: the body of another inverse formula refers to the formula by the same attribute.
+    (c) => c.tag === 'childFormulas' && new RegExp(`\\bmember="${escapeRegex(targetId)}"`).test(c.full.slice(0, c.full.indexOf('>')))
   );
   if (existing) {
     return (
@@ -2571,9 +3851,11 @@ function withInverseFormula(memberXml: string, inverseXml: string, targetId: str
  * with the resolved target id so an existing inverse for that target is replaced
  * rather than duplicated.
  */
-function inverseFor(doc: string, inverse: InverseFormula, formulaMemberId: string): [string, string] {
+function inverseFor(doc: string, inverse: InverseFormula, formulaMemberId: string, formulaDescription?: string): [string, string] {
   if (!inverse.target) throw new Error('inverse requires a target member.');
-  const targetId = resolveMemberReference(doc, inverse.target, 'inverse target');
+  // A formula being added is not in the document yet, so an inverse on itself is settled here.
+  const onItself = inverse.target === formulaMemberId || inverse.target === formulaDescription;
+  const targetId = onItself ? formulaMemberId : resolveMemberReference(doc, inverse.target, 'inverse target');
   const body = inverse.formula
     ? renderFormulaNode(inverse.formula, doc, 'Qry:formulaToken')
     : memberOperandToken(formulaMemberId, 'Qry:formulaToken');
@@ -2589,7 +3871,7 @@ function asTopLevelMember(memberXml: string): string {
 }
 
 /** Rename a member element built as a top-level member into a child member. */
-function asChildMember(memberXml: string): string {
+export function asChildMember(memberXml: string): string {
   return memberXml
     .replace(/^<Qry:members\b/, '<Qry:childMembers')
     .replace(/<\/Qry:members>$/, '</Qry:childMembers>');
@@ -2803,7 +4085,7 @@ async function resolveComponent(
   return { componentId, description, subComponentXml, extraSubComponents };
 }
 
-interface ResolvedStructure {
+export interface ResolvedStructure {
   structureId: string;
   infoObjectName: string;
   technicalName: string;
@@ -2820,7 +4102,7 @@ interface ResolvedStructure {
  * maps 1:1 into the container — nothing is renumbered, no !VIRTUAL ids. If that
  * shape does not hold we stop rather than guess.
  */
-async function resolveStructure(
+export async function resolveStructure(
   client: BwClient,
   structureName: string,
   target: 'rows' | 'columns'
@@ -2880,6 +4162,14 @@ async function resolveStructure(
  * bw_update_query_layout add_structure — findKeyFigureStructure matches both
  * forms (the reusable form only carries extra open-tag attributes).
  */
+/** The InfoProvider a query is built on. */
+export async function queryProviderName(client: BwClient, queryName: string): Promise<string> {
+  const body = (await client.get(`/sap/bw/modeling/query/${bwSeg(queryName.toLowerCase())}/a`, queryAccept())).body;
+  const provider = mainComponentProviderName(body);
+  if (!provider) throw new Error(`Query '${queryName.toUpperCase()}' names no InfoProvider.`);
+  return provider;
+}
+
 export async function bwUpdateQueryKeyFigures(
   client: BwClient,
   args: UpdateQueryKeyFiguresArgs
@@ -2940,6 +4230,26 @@ export async function bwUpdateQueryKeyFigures(
       }
       continue;
     }
+    if (op.action === 'duplicate_member') {
+      if (!op.member_id && !op.description && !op.component_name) {
+        throw new Error('duplicate_member requires member_id, description, or component_name.');
+      }
+      if (op.parent !== undefined || op.position !== undefined) {
+        throw new Error('duplicate_member places the copy after the original; move it with set_member_properties.');
+      }
+      continue;
+    }
+    if (op.action === 'set_structure_properties') {
+      if (op.visibility === undefined && op.suppress_zeros === undefined && op.technical_name === undefined) {
+        throw new Error('set_structure_properties requires visibility, suppress_zeros or technical_name.');
+      }
+      applyStructureSettings('<Qry:rows></Qry:rows>', {
+        visibility: op.visibility,
+        suppress_zeros: op.suppress_zeros,
+        technical_name: op.technical_name,
+      });
+      continue;
+    }
     if (op.action === 'switch_hierarchy') {
       if (!op.from_hierarchy || !op.to_hierarchy) {
         throw new Error('switch_hierarchy requires from_hierarchy and to_hierarchy.');
@@ -2983,7 +4293,8 @@ export async function bwUpdateQueryKeyFigures(
     } else {
       throw new Error(
         `Invalid action '${op.action}' (expected add_key_figure, add_ckf, add_rkf, add_formula, add_selection, ` +
-        `add_structure, remove_member, set_member_properties, set_member_restrictions, or switch_hierarchy).`
+        `add_structure, remove_member, set_member_properties, set_member_restrictions, switch_hierarchy, ` +
+        `duplicate_member, or set_structure_properties).`
       );
     }
   }
@@ -3008,34 +4319,26 @@ export async function bwUpdateQueryKeyFigures(
     collectFormulaVariables(op.formula, formulaVariableNames);
     collectFormulaVariables(op.inverse?.formula, formulaVariableNames);
   }
+  const conversionRequests = ops.flatMap((op) =>
+    (['currency', 'unit'] as const).flatMap((kind) => {
+      const spec = op.properties?.[`${kind}_conversion`];
+      return spec ? [{ kind, spec }] : [];
+    })
+  );
+  const conversions =
+    conversionRequests.length > 0
+      ? await prepareConversions(client, await queryProviderName(client, args.query_name), conversionRequests)
+      : { elements: new Map<string, string>(), definitions: [] };
+  const touchesConversions = ops.some((op) => op.properties?.currency_conversion !== undefined || op.properties?.unit_conversion !== undefined);
   const formulaVariables: ResolvedVariable[] = [];
   for (const name of formulaVariableNames) {
     const resolved = await resolveVariable(client, name);
-    assertFormulaVariable(name, resolved.characteristic);
+    assertFormulaVariable(name, resolved.characteristic, resolved.subComponentXml);
     formulaVariables.push(resolved);
   }
 
-  // A node variable in a member restriction is embedded as a subComponent too.
-  const nodeVariables = new Map<string, string>();
-  const nodeVariableDefs: ResolvedVariable[] = [];
-  for (const op of ops) {
-    for (const r of op.restrictions ?? []) {
-      if (!r.node_variable) continue;
-      const name = r.node_variable.toUpperCase();
-      if (nodeVariables.has(name)) continue;
-      const resolved = await resolveVariable(client, name);
-      if (!/<Qry:type>HierarchyNodes<\/Qry:type>/.test(resolved.subComponentXml)) {
-        throw new Error(`Variable '${name}' is not a hierarchy node variable; node_variable needs one.`);
-      }
-      if (resolved.characteristic !== r.infoobject.toUpperCase()) {
-        throw new Error(
-          `Variable '${name}' is defined on '${resolved.characteristic}', not on '${r.infoobject.toUpperCase()}'.`
-        );
-      }
-      nodeVariables.set(name, resolved.componentId);
-      nodeVariableDefs.push(resolved);
-    }
-  }
+  // A variable in a member restriction is embedded as a subComponent too.
+  const restrictionVariables = await resolveRestrictionVariables(client, ops.flatMap((op) => op.restrictions ?? []));
   const switchTargets = await checkHierarchyNodes(client, args.query_name, kind, ops);
 
   const touchedCharacteristics = new Set<string>();
@@ -3044,20 +4347,16 @@ export async function bwUpdateQueryKeyFigures(
   const summary: string[] = [];
   const mutate = (xml: string): string => {
     let doc = xml;
-    for (const v of [...formulaVariables, ...nodeVariableDefs]) {
-      if (!hasSubComponentId(doc, v.componentId)) doc = insertSubComponent(doc, v.subComponentXml);
-      for (const extra of v.extraSubComponents) {
-        if (!hasSubComponentId(doc, extra.id)) doc = insertSubComponent(doc, extra.xml);
-      }
-    }
+    const conversionVariablesBefore = touchesConversions ? conversionVariableIds(doc) : undefined;
+    doc = embedVariableDefinitions(doc, [...formulaVariables, ...restrictionVariables.definitions, ...conversions.definitions]);
     for (const op of ops) {
       if (op.action === 'add_key_figure') {
         const kyf = op.infoobject!.toUpperCase();
         const descEsc = escapeXml(op.description ?? kyf);
-        const restrictionGroups = buildRestrictionGroups(op.restrictions, nodeVariables);
+        const restrictionGroups = buildRestrictionGroups(op.restrictions, restrictionVariables);
         const vid = allocateVirtualId(doc);
         let memberXml = buildKeyFigureMember(vid, kyf, descEsc, op.description !== undefined, restrictionGroups);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc, conversions.elements);
         doc = insertKeyFigureMember(doc, memberXml, structureTarget, { parent: op.parent, position: op.position });
         summary.push(`add key figure ${kyf}`);
       } else if (op.action === 'add_ckf' || op.action === 'add_rkf') {
@@ -3074,13 +4373,13 @@ export async function bwUpdateQueryKeyFigures(
           }
         }
         const descEsc = escapeXml(op.description ?? resolved.description);
-        const restrictionGroups = buildRestrictionGroups(op.restrictions, nodeVariables);
+        const restrictionGroups = buildRestrictionGroups(op.restrictions, restrictionVariables);
         // Warn (but still append — the server allows it) if the component is
         // already referenced by an existing member.
         const dupMemberId = findMemberReferencingComponent(doc, resolved.componentId);
         const vid = allocateVirtualId(doc);
         let memberXml = buildComponentMember(vid, resolved.componentId, descEsc, op.description !== undefined, restrictionGroups);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc, conversions.elements);
         doc = insertKeyFigureMember(doc, memberXml, structureTarget, { parent: op.parent, position: op.position });
         let entry = `add ${kind.toUpperCase()} ${op.component_name!.toUpperCase()}`;
         if (dupMemberId) {
@@ -3097,10 +4396,11 @@ export async function bwUpdateQueryKeyFigures(
         if (op.exception_aggregation !== undefined) {
           memberXml = setMemberChildElement(memberXml, 'exceptionAggregation', excAggEl(op.exception_aggregation));
         }
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
         if (op.inverse) {
-          memberXml = withInverseFormula(memberXml, ...inverseFor(doc, op.inverse, vid));
+          // The new member is appended so that the inverse formula gets an id of its own.
+          memberXml = withInverseFormula(memberXml, ...inverseFor(doc + memberXml, op.inverse, vid, op.description));
         }
+        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc, conversions.elements);
         doc =
           kind === 'characteristics'
             ? insertCharacteristicMember(doc, memberXml, op.position, 'add_formula')
@@ -3136,10 +4436,8 @@ export async function bwUpdateQueryKeyFigures(
           'set_member_properties',
           kind
         );
-        let updated = op.properties ? applyMemberProperties(member.full, op.properties, doc) : member.full;
-        if (op.inverse) {
-          updated = withInverseFormula(updated, ...inverseFor(doc, op.inverse, member.id));
-        }
+        let updated = op.inverse ? withInverseFormula(member.full, ...inverseFor(doc, op.inverse, member.id)) : member.full;
+        if (op.properties) updated = applyMemberProperties(updated, op.properties, doc, conversions.elements);
         const label = `member ${member.id}${member.description ? ` (${member.description})` : ''}`;
         if (op.parent !== undefined || op.position !== undefined) {
           // Moving means removing the member first so the re-insert offsets are
@@ -3183,8 +4481,8 @@ export async function bwUpdateQueryKeyFigures(
         );
       } else if (op.action === 'add_selection') {
         const vid = allocateVirtualId(doc);
-        let memberXml = buildSelectionMember(vid, escapeXml(op.description!), op.restrictions!, nodeVariables);
-        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc);
+        let memberXml = buildSelectionMember(vid, escapeXml(op.description!), op.restrictions!, restrictionVariables);
+        if (op.properties) memberXml = applyMemberProperties(memberXml, op.properties, doc, conversions.elements);
         doc = insertCharacteristicMember(doc, memberXml, op.position, 'add_selection');
         summary.push(`add selection member '${op.description}'`);
       } else if (op.action === 'set_member_restrictions') {
@@ -3202,13 +4500,55 @@ export async function bwUpdateQueryKeyFigures(
         for (const r of op.restrictions!) {
           const iobj = r.infoobject.toUpperCase();
           const remove = checkRestriction(r, true);
-          updated = setMemberRestrictionGroup(updated, iobj, remove ? '' : buildRestrictionGroup(r, nodeVariables));
+          updated = setMemberRestrictionGroup(updated, iobj, remove ? '' : buildRestrictionGroup(r, restrictionVariables));
           changes.push(remove ? `remove ${iobj}` : `${iobj}${r.hierarchy ? ` in hierarchy ${r.hierarchy.toUpperCase()}` : ''}`);
         }
         doc = doc.slice(0, cdStart + member.start) + updated + doc.slice(cdStart + member.end);
         summary.push(
           `set restrictions on member ${member.id}${member.description ? ` (${member.description})` : ''}: ${changes.join(', ')}`
         );
+      } else if (op.action === 'duplicate_member') {
+        const { member, cdStart } = resolveOneMember(
+          doc,
+          { member_id: op.member_id, description: op.description, component_name: op.component_name },
+          'duplicate_member',
+          kind
+        );
+        if (member.tag === 'childFormulas') {
+          throw new Error(`duplicate_member: member ${member.id} is an inverse formula and is copied with its formula only.`);
+        }
+        const copy = copyMemberElement(member.full, doc);
+        const copyXml = op.properties ? applyMemberProperties(copy.xml, op.properties, doc, conversions.elements) : copy.xml;
+        doc = doc.slice(0, cdStart + member.end) + '\n' + copyXml + doc.slice(cdStart + member.end);
+        summary.push(
+          `duplicate member ${member.id}${member.description ? ` (${member.description})` : ''}` +
+            (copy.count > 1 ? ` with ${copy.count - 1} nested member(s)` : '')
+        );
+      } else if (op.action === 'set_structure_properties') {
+        const cd = findStructure(doc, kind);
+        const label = kind === 'characteristics' ? 'characteristic' : 'key figure';
+        if (!cd) throw new Error(`set_structure_properties: query has no ${label} structure.`);
+        if (/^<Qry:(?:rows|columns)\b[^>]*\breusable="true"/.test(cd.element)) {
+          throw new Error(
+            `set_structure_properties: the ${label} structure is the reusable structure ` +
+              `'${cd.element.match(/^<[^>]*\btechnicalName="([^"]*)"/)?.[1] ?? ''}'; its display settings belong to that ` +
+              'structure (bw_update_structure) and apply to every query using it.'
+          );
+        }
+        if (op.technical_name !== undefined) {
+          const name = normalizeMemberTechnicalName(op.technical_name);
+          const own = cd.element.slice(0, Math.max(0, cd.element.search(/<Qry:members\b/)) || cd.element.length);
+          if (!own.includes(`<Qry:mapName>${name}</Qry:mapName>`) && doc.includes(`<Qry:mapName>${name}</Qry:mapName>`)) {
+            throw new Error(`technical_name '${name}' is already used in this query; technical names are unique.`);
+          }
+        }
+        const updated = applyStructureSettings(cd.element, {
+          visibility: op.visibility,
+          suppress_zeros: op.suppress_zeros,
+          technical_name: op.technical_name,
+        });
+        doc = doc.slice(0, cd.start) + updated + doc.slice(cd.end);
+        summary.push(`set display settings of the ${label} structure`);
       } else if (op.action === 'switch_hierarchy') {
         const from = op.from_hierarchy!.toUpperCase();
         const to = op.to_hierarchy!.toUpperCase();
@@ -3255,7 +4595,7 @@ export async function bwUpdateQueryKeyFigures(
         );
       }
     }
-    return doc;
+    return conversionVariablesBefore ? dropUnusedConversionVariables(doc, conversionVariablesBefore) : doc;
   };
 
   const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
@@ -3286,6 +4626,18 @@ export interface UpdateQuerySettingsArgs {
   description?: string;
   zero_suppression_rows?: boolean;
   zero_suppression_columns?: boolean;
+  /** Which values the zero suppression looks at. */
+  zero_suppression_mode?: string;
+  /** Key date: "system" for the system date, or a fixed date (YYYYMMDD or YYYY-MM-DD). */
+  key_date?: string;
+  /** Variable on 0CALDAY supplying the key date. */
+  key_date_variable?: string;
+  /** Remote access: by OLE DB for OLAP, as Easy Query, by OData. */
+  rfc_enabled?: boolean;
+  easy_query?: boolean;
+  odata_support?: boolean;
+  /** Generate an external SAP HANA view for the query. */
+  hana_view?: boolean;
   result_position_top?: boolean;
   result_position_left?: boolean;
   sign_presentation?: string;
@@ -3298,7 +4650,73 @@ export interface UpdateQuerySettingsArgs {
   hierarchy_display_columns?: HierarchyDisplay;
   document_links?: DocumentLinks;
   used_as_infoprovider?: boolean;
+  planning_input_mode?: boolean;
+  planning_new_lines?: boolean;
+  planning_read_posted?: boolean;
+  variable_order?: string[];
+  /** Runtime properties to override (a value) or to let follow the InfoProvider again (null); {} lists them. */
+  runtime_properties?: RuntimePropertyInput;
   transport?: string;
+}
+
+/**
+ * Set attributes on the query's own planning element. Members carry a planning element of the
+ * same name, so the one meant is recognised by the attributes only the query-level element has.
+ */
+function setQueryPlanningAttrs(doc: string, attrs: Record<string, string>): string {
+  const region = locateMainComponentRegion(doc, 'planning settings');
+  const sub = doc.slice(region.start, region.end);
+  const m = /<Qry:planning\b(?=[^>]*\s(?:inputMode|symmetrical|newLines|readPosted)=)[^>]*?\/>/.exec(sub);
+  if (!m) throw new Error('The query document has no query-level planning element (planning settings).');
+  let element = m[0];
+  for (const [name, value] of Object.entries(attrs)) {
+    const attrRe = new RegExp(`\\s${escapeRegex(name)}="[^"]*"`);
+    const replacement = ` ${name}="${value}"`;
+    element = attrRe.test(element) ? element.replace(attrRe, replacement) : element.replace(/\/>$/, `${replacement}/>`);
+  }
+  const absStart = region.start + m.index;
+  return doc.slice(0, absStart) + element + doc.slice(absStart + m[0].length);
+}
+
+/**
+ * Reorder the variables of a query. The variable screen shows them in the order of their
+ * components in the document; components of other kinds keep their places, and variables that
+ * are not named follow the named ones in their current order.
+ */
+export function reorderQueryVariables(doc: string, order: string[]): string {
+  const wanted = order.map((n) => n.trim().toUpperCase());
+  const duplicate = wanted.find((n, i) => wanted.indexOf(n) !== i);
+  if (duplicate) throw new Error(`variable_order names ${duplicate} more than once.`);
+
+  const slots: { start: number; end: number; full: string; name: string }[] = [];
+  const re = /<Qry:subComponents\b[^>]*?(\/>|>[\s\S]*?<\/Qry:subComponents>)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(doc)) !== null) {
+    const openTag = m[0].match(/^<Qry:subComponents\b[^>]*?(?:\/?>)/)?.[0] ?? m[0];
+    if (!/xsi:type="Qry:Variable"/.test(openTag)) continue;
+    slots.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      full: m[0],
+      name: (openTag.match(/\btechnicalName="([^"]+)"/)?.[1] ?? '').toUpperCase(),
+    });
+  }
+  const missing = wanted.filter((n) => !slots.some((s) => s.name === n));
+  if (missing.length > 0) {
+    throw new Error(
+      `variable_order names ${missing.join(', ')}, which the query does not use. ` +
+      `Variables of the query: ${slots.map((s) => s.name).join(', ') || '(none)'}.`
+    );
+  }
+  const reordered = [
+    ...wanted.map((n) => slots.find((s) => s.name === n)!),
+    ...slots.filter((s) => !wanted.includes(s.name)),
+  ];
+  let out = doc;
+  for (let i = slots.length - 1; i >= 0; i--) {
+    out = out.slice(0, slots[i].start) + reordered[i].full + out.slice(slots[i].end);
+  }
+  return out;
 }
 
 /**
@@ -3377,6 +4795,75 @@ function setQueryDescription(doc: string, descEsc: string): string {
  * provided settings are applied; the provider, technical name, and package cannot
  * be changed.
  */
+export const SIGN_PRESENTATIONS = ['inFrontOf', 'behind', 'inBrackets'];
+export const ZERO_SUPPRESSION_MODES = ['forResultsOnly', 'forAllValues'];
+
+const REMOTE_ACCESS_SWITCHES: [keyof UpdateQuerySettingsArgs, string][] = [
+  ['rfc_enabled', 'rfcEnabled'],
+  ['easy_query', 'easyQuery'],
+  ['odata_support', 'odataSupport'],
+  ['hana_view', 'hanaView'],
+];
+
+/**
+ * The remote access switches the saved query does not carry as requested. The backend drops
+ * one it cannot honour, for example an SAP HANA view on a provider without one, and still
+ * reports the query as consistent.
+ */
+export function remoteAccessNotApplied(savedDoc: string, args: UpdateQuerySettingsArgs): string[] {
+  const start = savedDoc.indexOf('<Qry:mainComponent');
+  const openTag = start < 0 ? '' : savedDoc.slice(start, savedDoc.indexOf('>', start) + 1);
+  const out: string[] = [];
+  for (const [arg, attr] of REMOTE_ACCESS_SWITCHES) {
+    const wanted = args[arg] as boolean | undefined;
+    if (wanted === undefined) continue;
+    const stored = openTag.includes(` ${attr}="true"`);
+    if (stored !== wanted) out.push(arg as string);
+  }
+  return out;
+}
+
+/** A key date as the query stores it (YYYYMMDD), from that form or from YYYY-MM-DD. */
+export function keyDateLiteral(value: string): string {
+  const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(value.trim());
+  const valid = m && Number(m[2]) >= 1 && Number(m[2]) <= 12 && Number(m[3]) >= 1 && Number(m[3]) <= 31;
+  if (!m || !valid) throw new Error(`Invalid key_date '${value}' (expected "system", YYYYMMDD or YYYY-MM-DD).`);
+  return `${m[1]}${m[2]}${m[3]}`;
+}
+
+/**
+ * Replace the key date of the query: the system date, a fixed date, or a variable given by
+ * name and component id. Returns the document and the id of the variable it referenced before.
+ */
+export function setQueryKeyDate(
+  doc: string,
+  keyDate: { kind: 'system' } | { kind: 'fixed'; date: string } | { kind: 'variable'; name: string; componentId: string }
+): { doc: string; previousVariable?: string } {
+  const region = locateMainComponentRegion(doc, 'key date');
+  const sub = doc.slice(region.start, region.end);
+  const m = /<Qry:keyDate\b[^>]*?(\/>|>[\s\S]*?<\/Qry:keyDate>)/.exec(sub);
+  if (!m) throw new Error('The query document has no key date element.');
+  const previousVariable = m[0].match(/<Qry:variable>([^<]+)<\/Qry:variable>/)?.[1];
+  let element: string;
+  if (keyDate.kind === 'system') {
+    element = '<Qry:keyDate default="true"/>';
+  } else if (keyDate.kind === 'fixed') {
+    element = `<Qry:keyDate default="false"><Qry:type>Value</Qry:type><Qry:value>${keyDate.date}</Qry:value></Qry:keyDate>`;
+  } else {
+    element = `<Qry:keyDate default="false"><Qry:type>VariableCIN</Qry:type><Qry:value>${escapeXml(keyDate.name)}</Qry:value><Qry:variable>${keyDate.componentId}</Qry:variable></Qry:keyDate>`;
+  }
+  const at = region.start + m.index;
+  return { doc: doc.slice(0, at) + element + doc.slice(at + m[0].length), previousVariable };
+}
+export const ZERO_PRESENTATION_KINDS = ['withCurrency', 'withoutCurrency', 'asSpace', 'custom'];
+
+/** The literal as the model spells it. BW replaces a literal it does not know with the default and reports success. */
+export function settingLiteral(parameter: string, value: string, literals: string[]): string {
+  const hit = literals.find((l) => l.toLowerCase() === value.trim().toLowerCase());
+  if (!hit) throw new Error(`${parameter} "${value}" is not valid; use one of ${literals.join(', ')}.`);
+  return hit;
+}
+
 export async function bwUpdateQuerySettings(
   client: BwClient,
   args: UpdateQuerySettingsArgs
@@ -3390,6 +4877,47 @@ export async function bwUpdateQuerySettings(
 
   const bool = (b: boolean) => (b ? 'true' : 'false');
   const applied: string[] = [];
+
+  let runtimeRules: RuntimeRule[] = [];
+  if (args.runtime_properties !== undefined) {
+    if (args.runtime_properties === null || typeof args.runtime_properties !== 'object' || Array.isArray(args.runtime_properties)) {
+      throw new Error('runtime_properties takes an object of property names and values.');
+    }
+    runtimeRules = await fetchRuntimeRules(client, args.query_name);
+    if (runtimeRules.length === 0) {
+      throw new Error('The system returned no rules for the runtime properties of this query, so they cannot be checked.');
+    }
+    if (Object.keys(args.runtime_properties).length === 0) {
+      if (settingKeys.length > 1) {
+        throw new Error('An empty runtime_properties lists what can be set and saves nothing; give it without other settings.');
+      }
+      const current = await client.get(`/sap/bw/modeling/query/${bwSeg(args.query_name.toLowerCase())}/a`, queryAccept());
+      return JSON.stringify({
+        success: true,
+        query_name: args.query_name.toUpperCase(),
+        saved: false,
+        runtime_property_options: listRuntimeOptions(readRuntimeAttributes(current.body), runtimeRules),
+        note: 'A property without "value" follows the InfoProvider and takes the default shown. Nothing was changed.',
+      });
+    }
+  }
+
+  if (args.key_date !== undefined && args.key_date_variable !== undefined) {
+    throw new Error('Give either key_date or key_date_variable, not both.');
+  }
+  const fixedKeyDate = args.key_date !== undefined && args.key_date.toLowerCase() !== 'system' ? keyDateLiteral(args.key_date) : undefined;
+  let keyDateVariable: ResolvedVariable | undefined;
+  if (args.key_date_variable !== undefined) {
+    keyDateVariable = await resolveVariable(client, args.key_date_variable);
+    if (keyDateVariable.characteristic !== '0CALDAY') {
+      throw new Error(
+        `Variable '${args.key_date_variable.toUpperCase()}' is defined on '${keyDateVariable.characteristic}'; the key date takes a variable on 0CALDAY.`
+      );
+    }
+    if (variableSelectionType(keyDateVariable.subComponentXml) !== 'areaSelection' || !/<Qry:represents>SingleValue<\/Qry:represents>/.test(keyDateVariable.subComponentXml)) {
+      throw new Error(`Variable '${args.key_date_variable.toUpperCase()}' is not a single value variable; the key date needs one.`);
+    }
+  }
 
   const applyHierarchy = (doc: string, tag: string, h: HierarchyDisplay, context: string): string => {
     const attrs: Record<string, string> = {};
@@ -3413,6 +4941,9 @@ export async function bwUpdateQuerySettings(
     const zs: Record<string, string> = {};
     if (args.zero_suppression_rows !== undefined) zs['rows'] = bool(args.zero_suppression_rows);
     if (args.zero_suppression_columns !== undefined) zs['columns'] = bool(args.zero_suppression_columns);
+    if (args.zero_suppression_mode !== undefined) {
+      zs['mode'] = settingLiteral('zero_suppression_mode', args.zero_suppression_mode, ZERO_SUPPRESSION_MODES);
+    }
     if (Object.keys(zs).length > 0) {
       doc = setSettingElementAttrs(doc, 'zeroSuppression', zs, 'zero suppression');
       applied.push('zero_suppression');
@@ -3427,7 +4958,7 @@ export async function bwUpdateQuerySettings(
     }
 
     const zp: Record<string, string> = {};
-    if (args.zero_presentation_kind !== undefined) zp['kind'] = escapeXml(args.zero_presentation_kind);
+    if (args.zero_presentation_kind !== undefined) zp['kind'] = settingLiteral('zero_presentation_kind', args.zero_presentation_kind, ZERO_PRESENTATION_KINDS);
     if (args.zero_presentation_custom_value !== undefined) zp['customValue'] = escapeXml(args.zero_presentation_custom_value);
     if (Object.keys(zp).length > 0) {
       doc = setSettingElementAttrs(doc, 'zeroPresentation', zp, 'zero presentation');
@@ -3455,7 +4986,7 @@ export async function bwUpdateQuerySettings(
     }
 
     if (args.sign_presentation !== undefined) {
-      doc = setMainComponentAttr(doc, 'signPresentation', escapeXml(args.sign_presentation));
+      doc = setMainComponentAttr(doc, 'signPresentation', settingLiteral('sign_presentation', args.sign_presentation, SIGN_PRESENTATIONS));
       applied.push('sign_presentation');
     }
     if (args.suppress_repeated_key_values !== undefined) {
@@ -3470,19 +5001,75 @@ export async function bwUpdateQuerySettings(
       doc = setMainComponentAttr(doc, 'adjustFormatting', bool(args.adjust_formatting));
       applied.push('adjust_formatting');
     }
+    for (const [arg, attr] of REMOTE_ACCESS_SWITCHES) {
+      const value = args[arg] as boolean | undefined;
+      if (value === undefined) continue;
+      doc = setMainComponentAttr(doc, attr, bool(value));
+      applied.push(arg);
+    }
+    if (args.key_date !== undefined || keyDateVariable) {
+      if (keyDateVariable) doc = embedVariableDefinitions(doc, [keyDateVariable]);
+      const result = setQueryKeyDate(
+        doc,
+        keyDateVariable
+          ? { kind: 'variable', name: args.key_date_variable!.toUpperCase(), componentId: keyDateVariable.componentId }
+          : fixedKeyDate
+            ? { kind: 'fixed', date: fixedKeyDate }
+            : { kind: 'system' }
+      );
+      doc = result.doc;
+      if (result.previousVariable && result.previousVariable !== keyDateVariable?.componentId) {
+        doc = dropUnreferencedVariables(doc, [result.previousVariable]);
+      }
+      applied.push('key_date');
+    }
     if (args.used_as_infoprovider !== undefined) {
       doc = setSettingElementAttrs(doc, 'runtimeProperties', { infoProviderSupport: bool(args.used_as_infoprovider) }, 'runtime properties');
       applied.push('used_as_infoprovider');
+    }
+
+    const pl: Record<string, string> = {};
+    if (args.planning_input_mode !== undefined) pl['inputMode'] = bool(args.planning_input_mode);
+    if (args.planning_new_lines !== undefined) pl['newLines'] = bool(args.planning_new_lines);
+    if (args.planning_read_posted !== undefined) pl['readPosted'] = bool(args.planning_read_posted);
+    if (Object.keys(pl).length > 0) {
+      doc = setQueryPlanningAttrs(doc, pl);
+      applied.push('planning');
+    }
+
+    if (args.variable_order !== undefined) {
+      if (!Array.isArray(args.variable_order) || args.variable_order.length === 0) {
+        throw new Error('variable_order must name at least one variable.');
+      }
+      doc = reorderQueryVariables(doc, args.variable_order);
+      applied.push('variable_order');
+    }
+
+    if (args.runtime_properties !== undefined) {
+      const result = applyRuntimeProperties(readRuntimeAttributes(doc), args.runtime_properties, runtimeRules);
+      doc = writeRuntimeAttributes(doc, result.attrs);
+      applied.push(...result.applied);
     }
 
     return doc;
   };
 
   const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
+  let notApplied: string[] = [];
+  if (REMOTE_ACCESS_SWITCHES.some(([arg]) => args[arg] !== undefined)) {
+    const saved = await client.get(`/sap/bw/modeling/query/${bwSeg(args.query_name.toLowerCase())}/a?forceCacheUpdate=true`, queryAccept());
+    notApplied = remoteAccessNotApplied(saved.body, args);
+  }
   return JSON.stringify({
     success: true,
     query_name: args.query_name.toUpperCase(),
-    applied_settings: applied,
+    applied_settings: applied.filter((a) => !notApplied.includes(a)),
+    ...(notApplied.length > 0
+      ? {
+          not_applied: notApplied,
+          note: 'The backend saved the query without these switches; the check messages say why where it gives a reason.',
+        }
+      : {}),
     check_messages: messages,
   });
 }

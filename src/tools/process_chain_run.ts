@@ -1,4 +1,4 @@
-import { BwClient, bwSeg, odataString } from '../bw-client.js';
+import { BwClient, bw4ChainSeg, bwSeg, odataString } from '../bw-client.js';
 
 const MONITORING = '/sap/bc/http/sap/bw4/v1/monitoring';
 const POLL_INTERVAL_MS = 5000;
@@ -56,6 +56,11 @@ async function readStatus(client: BwClient, logid: string, query: string): Promi
   return parseRunStatus(res.body);
 }
 
+/** The status of a run, read without polling or updating it (the monitor's own read). */
+export function readRunStatus(client: BwClient, logid: string): Promise<ChainRunStatus> {
+  return readStatus(client, logid, '?nopoll=true&noupdate=true');
+}
+
 /**
  * Start a process chain once, now, as the BW/4HANA Cockpit does with "Execute" →
  * "Asynchronous": the run goes to the background under the chain's technical user, and its
@@ -82,7 +87,7 @@ export async function bwStartProcessChain(
   const res = await client
     // An empty Buffer, not '': axios serialises an empty string under a JSON content type as
     // `""`, and the handler reads any body as a callback target ("no HTTP destination found").
-    .rawPost(`${MONITORING}/processchains/${bwSeg(chain)}/start`, Buffer.alloc(0), {
+    .rawPost(`${MONITORING}/processchains/${bw4ChainSeg(chain)}/start`, Buffer.alloc(0), {
       'Content-Type': 'application/json',
       Accept: '*/*',
       'x-csrf-token': csrf,
@@ -184,7 +189,7 @@ export function buildRestartUrl(chainId: string, logId: string, step: ChainStep)
   return `${PCM_ODATA}/ChainProcessRestart?${params.join('&')}`;
 }
 
-async function readChainSteps(client: BwClient, chainId: string, logId: string): Promise<ChainStep[]> {
+export async function readChainSteps(client: BwClient, chainId: string, logId: string): Promise<ChainStep[]> {
   const filter = encodeURIComponent(`chainId eq ${odataString(chainId)} and logId eq ${odataString(logId)}`);
   const res = await client.rawGet(`${PCM_ODATA}/ChainProcessSet?$format=json&$filter=${filter}`, {
     Accept: 'application/json',

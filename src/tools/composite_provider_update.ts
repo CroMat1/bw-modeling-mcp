@@ -6,7 +6,9 @@ import {
   bwSeg,
   bwEncodeSeg,
   bwEscapeName,
+  bwUnescapeName,
 } from '../bw-client.js';
+import { enterScope, leaveScope } from './composite_provider_nodes.js';
 import {
   NameUsage,
   NewElementDefaults,
@@ -69,8 +71,8 @@ function parseInputs(xml: string): CompositeInput[] {
     const block = m[0];
     const openTag = block.match(/<input\b[^>]*>/)?.[0] ?? '';
     const entity = block.match(/<entity>([^<]*)<\/entity>/)?.[1] ?? '';
-    const providerName =
-      attr(openTag, 'name') || entity.split('/').pop()?.replace(/\.composite#\/\/$/, '') || '';
+    const providerName = bwUnescapeName(
+      attr(openTag, 'name') || (entity.split('/').pop()?.replace(/\.composite#\/\/$/, '') ?? ''));
     inputs.push({ block, alias: attr(openTag, 'alias'), providerName: providerName.toUpperCase() });
   }
   return inputs;
@@ -201,7 +203,7 @@ export async function bwUpdateCompositeProvider(
 ): Promise<string> {
   const cpUpper = compositeProviderName.toUpperCase();
   const fieldNames = splitList(infoObjectName);
-  const providerFilter = splitList(sourceProviders);
+  const providerFilter = splitList(sourceProviders).map(bwUnescapeName);
 
   if (fieldNames.length === 0) {
     return JSON.stringify({
@@ -213,7 +215,7 @@ export async function bwUpdateCompositeProvider(
   const cpPath = `/sap/bw/modeling/hcpr/${bwSeg(compositeProviderName)}/m`;
   const cpResult = await freshRead(cpPath, hcprAccept());
   const timestamp = cpResult.headers['timestamp'] ?? cpResult.headers['TIMESTAMP'];
-  let xml = cpResult.body;
+  let xml = enterScope(cpResult.body);
 
   const inputs = parseInputs(xml);
   const processed: string[] = [];
@@ -353,7 +355,7 @@ export async function bwUpdateCompositeProvider(
 
   const lockHandle = await client.lock('hcpr', compositeProviderName);
   try {
-    await client.put('hcpr', compositeProviderName, lockHandle, xml, timestamp, transport);
+    await client.put('hcpr', compositeProviderName, lockHandle, leaveScope(xml), timestamp, transport);
   } catch (err) {
     await client.unlock('hcpr', compositeProviderName).catch(() => {/* ignore unlock error */});
     throw err;

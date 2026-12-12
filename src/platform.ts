@@ -26,6 +26,7 @@
  * a classic system sees the intersection.
  */
 import type { BwClient } from './bw-client.js';
+import { currentEnvironment } from './request-context.js';
 
 export type Platform = 'bw4' | 'classic';
 
@@ -113,57 +114,76 @@ function fallbackProfile(detail: string): PlatformProfile {
  */
 const DETECT_TIMEOUT_MS = 15_000;
 
-let detection: Promise<PlatformProfile> | null = null;
-let cached: PlatformProfile | null = null;
+/**
+ * One detection per environment (`dev`, `prod`), keyed by the environment of the active call
+ * (`currentEnvironment()`), `default` outside a call. Two systems behind one server may differ.
+ */
+interface PlatformSlot {
+  detection: Promise<PlatformProfile> | null;
+  cached: PlatformProfile | null;
+}
+const slots = new Map<string, PlatformSlot>();
+
+function slotFor(key: string): PlatformSlot {
+  let slot = slots.get(key);
+  if (!slot) {
+    slot = { detection: null, cached: null };
+    slots.set(key, slot);
+  }
+  return slot;
+}
+
+const activeKey = (): string => currentEnvironment() ?? 'default';
 
 /**
- * Detect the platform once per process and cache it.
+ * Detect the platform once per process and environment, and cache it.
  *
  * Module level rather than per server: the HTTP transport builds a fresh `Server` for every
  * request (http.ts), so anything held by `createServer()` would be re-detected on each call.
- * The platform of an instance cannot change while the process runs, and both reads are
+ * The platform of a system cannot change while the process runs, and both reads are
  * read-only system metadata, identical for every caller — under principal propagation the
  * first caller's client happens to run them, which is unproblematic for that reason.
  *
  * Cleared on failure, like the media type discovery: one transient error during the first
  * request must not fix a wrong verdict for the life of the process.
  */
-export function ensurePlatform(client: BwClient): Promise<PlatformProfile> {
-  if (!detection) {
+export function ensurePlatform(client: BwClient, key: string = activeKey()): Promise<PlatformProfile> {
+  const slot = slotFor(key);
+  if (!slot.detection) {
     let timer: NodeJS.Timeout;
     const bounded = new Promise<PlatformProfile>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`no answer within ${DETECT_TIMEOUT_MS} ms`)), DETECT_TIMEOUT_MS);
       timer.unref?.();
     });
-    detection = Promise.race([detect(client), bounded])
+    slot.detection = Promise.race([detect(client), bounded])
       .finally(() => clearTimeout(timer))
       .then((profile) => {
-        cached = profile;
+        slot.cached = profile;
         return profile;
       })
       .catch((err) => {
-        detection = null;
+        slot.detection = null;
         const profile = fallbackProfile(`detection failed (${err}) — full tool surface offered`);
-        cached = profile;
+        slot.cached = profile;
         process.stderr.write(
-          `[bw-modeling-mcp] Warning: platform detection failed (${err}); offering the full ` +
-            `tool surface. Set BW_PLATFORM=classic if this system is a classic BW release.\n`,
+          `[bw-modeling-mcp] Warning: platform detection failed${key === 'default' ? '' : ` (${key})`} (${err}); offering the full ` +
+            `tool surface. Set BW_PLATFORM=classic if this system is a classic BW release.
+`,
         );
         return profile;
       });
   }
-  return detection;
+  return slot.detection;
 }
 
-/** The cached verdict, or undefined before the first detection. Never triggers a call. */
-export function cachedPlatform(): PlatformProfile | undefined {
-  return cached ?? undefined;
+/** The cached verdict for the environment (default: the active call's), or undefined. Never triggers a call. */
+export function cachedPlatform(key: string = activeKey()): PlatformProfile | undefined {
+  return slots.get(key)?.cached ?? undefined;
 }
 
 /** Test seam: drop the cache so a test can detect against another system in-process. */
 export function resetPlatformCache(): void {
-  detection = null;
-  cached = null;
+  slots.clear();
 }
 
 async function detect(client: BwClient): Promise<PlatformProfile> {
@@ -233,6 +253,8 @@ const COLLECTION_NEEDS: Record<string, string[]> = {
   bw_create_transformation: ['trfn'],
   bw_update_transformation: ['trfn'],
   bw_set_transformation_runtime: ['trfn'],
+  bw_update_transformation_settings: ['trfn'],
+  bw_update_transformation_rule_group: ['trfn'],
   bw_set_transformation_routine: ['trfn'],
   bw_set_transformation_routine_fields: ['trfn'],
   bw_set_transformation_expert_routine: ['trfn'],
@@ -258,6 +280,7 @@ const COLLECTION_NEEDS: Record<string, string[]> = {
   bw_append_process_chain_dtp: ['rspc'],
   bw_swap_process_chain_dtp: ['rspc'],
   bw_add_process_chain_program: ['rspc'],
+  bw_add_process_chain_decision: ['rspc'],
   bw_add_process_chain_plswitch: ['rspc'],
   bw_create_decision_variant: ['rspc'],
 
@@ -291,6 +314,13 @@ const COLLECTION_NEEDS: Record<string, string[]> = {
   // the value help under `is/values`, which works on classic.
   bw_query_data: ['reporting'],
 
+  // The check of query components sits next to the component replication resource, and a
+  // system publishes both or neither.
+  bw_check_query_component: ['compreplication'],
+  // The generation service is a link of the query collection, not a collection; it is
+  // missing on the releases that lack the component check.
+  bw_generate_query: ['compreplication'],
+
   // The data flow graph. `bw_xref` walks the same edges one object at a time.
   bw_get_dataflow: ['dmod'],
 };
@@ -304,6 +334,8 @@ const COLLECTION_NEEDS: Record<string, string[]> = {
  * ICF logon error page, and the monitoring OData services are not registered at all
  * ("no service found for name …").
  */
+const BPF_SERVICES = 'the Business Process Flow services of the BPC web client for BW/4HANA';
+
 const BW4_ONLY: Record<string, string> = {
   // Request monitor — /sap/bc/http/sap/bw4/v1/manage.
   bw_list_requests: 'the BW/4HANA manage API (/sap/bw4/v1/manage)',
@@ -339,6 +371,51 @@ const BW4_ONLY: Record<string, string> = {
   bw_list_remodeling_requests: 'the remodeling monitor OData service (RV_C_RSCNVMONITOR_CDS)',
   bw_get_remodeling_request: 'the remodeling monitor OData service (RV_C_RSCNVMONITOR_CDS)',
   bw_run_remodeling: 'the remodeling monitor OData service (RV_C_RSCNVMONITOR_CDS)',
+
+  // Business Process Flows — the services of the BPC 11 web client (/sap/bw/ina repository actions,
+  // /sap/bw/cs). BPC 11 runs on BW/4HANA only; a classic release carries another BPC with another client.
+  bw_activate_bpf_template: BPF_SERVICES,
+  bw_add_bpf_action: BPF_SERVICES,
+  bw_add_bpf_activity: BPF_SERVICES,
+  bw_add_bpf_template_to_transport: BPF_SERVICES,
+  bw_approve_bpf_activity: BPF_SERVICES,
+  bw_archive_bpf_instance: BPF_SERVICES,
+  bw_change_bpf_instance_owner: BPF_SERVICES,
+  bw_complete_bpf_activity: BPF_SERVICES,
+  bw_copy_bpf_template: BPF_SERVICES,
+  bw_create_bpf_instance: BPF_SERVICES,
+  bw_create_bpf_template: BPF_SERVICES,
+  bw_delete_bpf_instance: BPF_SERVICES,
+  bw_delete_bpf_template_draft: BPF_SERVICES,
+  bw_edit_bpf_template: BPF_SERVICES,
+  bw_finalize_bpf_instance: BPF_SERVICES,
+  bw_get_bpf_instance: BPF_SERVICES,
+  bw_get_bpf_monitor: BPF_SERVICES,
+  bw_get_bpf_report_variables: BPF_SERVICES,
+  bw_get_bpf_template: BPF_SERVICES,
+  bw_list_bpf_instances: BPF_SERVICES,
+  bw_list_bpf_reopen_activities: BPF_SERVICES,
+  bw_list_bpf_template_versions: BPF_SERVICES,
+  bw_list_bpf_templates: BPF_SERVICES,
+  bw_list_bpf_todo: BPF_SERVICES,
+  bw_list_bpf_web_applications: BPF_SERVICES,
+  bw_move_bpf_action: BPF_SERVICES,
+  bw_move_bpf_activity: BPF_SERVICES,
+  bw_new_bpf_template_version: BPF_SERVICES,
+  bw_reject_bpf_activity: BPF_SERVICES,
+  bw_remove_bpf_action: BPF_SERVICES,
+  bw_remove_bpf_activity: BPF_SERVICES,
+  bw_reopen_bpf_activity: BPF_SERVICES,
+  bw_reset_bpf_instance: BPF_SERVICES,
+  bw_resume_bpf_instance: BPF_SERVICES,
+  bw_set_bpf_activity_performers: BPF_SERVICES,
+  bw_start_bpf_instance: BPF_SERVICES,
+  bw_suspend_bpf_instance: BPF_SERVICES,
+  bw_unlock_bpf_template: BPF_SERVICES,
+  bw_update_bpf_action: BPF_SERVICES,
+  bw_update_bpf_activity: BPF_SERVICES,
+  bw_update_bpf_template: BPF_SERVICES,
+  bw_validate_bpf_template: BPF_SERVICES,
 };
 
 /**

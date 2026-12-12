@@ -43,12 +43,17 @@ const READ_TOOLS = new Set([
   'bw_check',
   'bw_get_adso',
   'bw_get_afo_workbook',
+  'bw_get_bpf_instance',
+  'bw_get_bpf_monitor',
+  'bw_get_bpf_report_variables',
+  'bw_get_bpf_template',
   'bw_get_aggregation_level',
   'bw_get_ckf',
   'bw_get_composite_provider',
   'bw_get_dataflow',
   'bw_get_datasource',
   'bw_get_dtp',
+  'bw_get_dtp_simulation_fields',
   'bw_get_dtps',
   'bw_get_filter_values',
   'bw_get_infoarea',
@@ -67,8 +72,10 @@ const READ_TOOLS = new Set([
   'bw_get_hierarchy',
   'bw_get_query',
   'bw_get_query_roles',
+  'bw_check_query_component',
   'bw_get_remodeling_request',
   'bw_get_request',
+  'bw_get_key_figure_folders',
   'bw_get_rkf',
   'bw_get_role_queries',
   'bw_get_roles',
@@ -79,6 +86,12 @@ const READ_TOOLS = new Set([
   'bw_list_changeable_transports',
   'bw_list_contents',
   'bw_list_afo_workbooks',
+  'bw_list_bpf_instances',
+  'bw_list_bpf_reopen_activities',
+  'bw_list_bpf_template_versions',
+  'bw_list_bpf_templates',
+  'bw_list_bpf_todo',
+  'bw_list_bpf_web_applications',
   'bw_list_datasources',
   'bw_list_process_chain_last_status',
   'bw_list_process_chain_runs',
@@ -88,9 +101,11 @@ const READ_TOOLS = new Set([
   'bw_list_source_systems',
   'bw_preview_datasource',
   'bw_query_data',
+  'bw_query_flat',
   'bw_query_statistics',
   'bw_read_metadata_tables',
   'bw_search',
+  'bw_simulate_dtp',
   'bw_system_profile',
   'bw_xref',
 ]);
@@ -155,7 +170,10 @@ export function requiredScope(toolName: string): Scope {
   return scopesFor(toolName)[0];
 }
 
-// ── Modalita' sola lettura (BW_READ_ONLY) ─────────────────────────────────────
+// ── Sola lettura per ambiente ────────────────────────────────────────────────
+//
+// Quale ambiente e' in sola lettura lo decide environments.ts (PROD sempre, DEV salvo
+// BW_DEV_READ_ONLY=0, tutti con BW_READ_ONLY vero); qui si decide cosa e' una scrittura.
 //
 // Unico punto di classificazione: READ_TOOLS (sopra) dice cosa legge, tutto il resto e'
 // scrittura. DESTRUCTIVE_TOOLS e' il sottoinsieme delle scritture che cancellano dati o
@@ -187,6 +205,26 @@ const DESTRUCTIVE_TOOLS = new Set([
   'bw_activate_process_chain',
   'bw_create_transport_task',
   'bw_restart_process_chain_step',
+  // upstream v2.2-v2.3 (merge del 12/12/2026): BPF e query
+  'bw_delete_bpf_instance',
+  'bw_delete_bpf_template_draft',
+  'bw_remove_bpf_activity',
+  'bw_remove_bpf_action',
+  'bw_create_bpf_instance',
+  'bw_start_bpf_instance',
+  'bw_suspend_bpf_instance',
+  'bw_resume_bpf_instance',
+  'bw_reset_bpf_instance',
+  'bw_finalize_bpf_instance',
+  'bw_archive_bpf_instance',
+  'bw_complete_bpf_activity',
+  'bw_approve_bpf_activity',
+  'bw_reject_bpf_activity',
+  'bw_reopen_bpf_activity',
+  'bw_activate_bpf_template',
+  'bw_unlock_bpf_template',
+  'bw_add_bpf_template_to_transport',
+  'bw_generate_query',
 ]);
 
 /**
@@ -201,18 +239,41 @@ const DESTRUCTIVE_TOOLS = new Set([
  */
 const READ_ONLY_EXCLUDED = new Set(['bw_check']);
 
+// Letture nuove di upstream v2.2-v2.3, verificate nel sorgente al merge del 12/12/2026 e lasciate in
+// sola lettura: `bw_check_query_component` fa una GET su `/sap/bw/modeling/comp/checkrepair/{name}`
+// (solo il controllo, nessuna riparazione); `bw_get_key_figure_folders` una GET dell'albero delle
+// cartelle; le letture BPF (`bw_get_bpf_*`, `bw_list_bpf_*`) usano GET o il servizio InA con le sole
+// azioni di lettura `LIST`, `GET`, `get_version_list`, `get_version_info`, `get_version_identity_dim`,
+// `get_version_assignment`, `get_monitor`, `get_todolist`, `get_reopen_list` (una POST che legge, come
+// `bw_query_data`). `bw_validate_bpf_template` resta fuori da READ_TOOLS, come nella sorgente.
+
+// `bw_simulate_dtp` sta in READ_TOOLS per decisione dell'utente del 17/11/2026 («mettilo
+// sempre allow. non scrive, simula. lancia ma non succede nulla è una api costruita appositamente per
+// lanciare in produzione»; e poi, su `bw_run` e `bw_data`: «questi 2 mi raccomando ask, solo
+// simulate è allow»): compare e funziona anche con BW_READ_ONLY=1. Nella superficie focused e' un
+// tool autonomo con il suo nome (`STANDALONE_TOOLS` in `surface/focused.ts`), fuori da `bw_run` e
+// da `bw_data`, perche' i permessi di Claude Code vanno per nome di tool: cosi' `bw_simulate_dtp`
+// sta in allow mentre `bw_run` e `bw_data` restano in ask. Solo la modalita' sincrona; quella
+// asincrona (crea un job) non e' portata. Fatti dal sorgente ABAP del servizio (`/sap/bc/zbw_dtp_sim`, pacchetto
+// ZBW_MCP_DTP_SIM, classi ZCL_BW_DTP_SIM_HTTP e ZCL_BW_DTP_SIM_READER, letto il 17/11/2026): la POST
+// sincrona crea per ogni DTP una request di simulazione; su un DTP delta crea anche una copia FULL
+// temporanea del DTP, la attiva (COMMIT WORK) e poi la cancella con force_deletion, best effort (se la
+// cancellazione fallisce la copia resta); un DTP delta senza filtri e' rifiutato dal servizio;
+// autorizzazione S_RS_DTP 16 (Execute).
+// `bw_get_dtp_simulation_fields` e' una lettura provata dallo stesso sorgente: la GET `?dtp=` fa solo
+// SELECT su RSBKDTP/RSDSSEGFD/DD03L/DD02L/RSDCUBEIOBJ e legge l'oggetto DTP, autorizzazione S_RS_DTP 03
+// (Display). `bw_query_flat` e' una lettura provata dal sorgente di `/sap/bc/zbw_query_api` (pacchetto
+// ZBW_MCP_QUERY_API, classi ZCL_BW_QUERY_API_HTTP e ZCL_BW_QUERY_API_READER, letto il 17/11/2026):
+// nessuna scrittura su DB, nessun COMMIT, nessun job, nessun salvataggio BICS; layout, filtri e
+// variabili restano nella sessione BICS, chiusa a fine richiesta. Restano gli effetti di ogni
+// esecuzione di query (statistiche, cache OLAP, generazione del runtime), come `bw_query_data`/RSRT.
+// Perche' una lettura non finisca su un altro nodo per un valore di configurazione, i path stanno
+// sotto `/sap/bc/` (mai `/sap/bw/modeling`, ADT o SOAP) e quello della query non e' mai quello della
+// simulazione (`servicePath` in `tools/zservice.ts`, rifiuto prima di ogni richiesta).
+
 /** True se il tool non modifica nulla nel BW. Un nome sconosciuto e' una scrittura. */
 export function isReadOnlyTool(toolName: string): boolean {
   return READ_TOOLS.has(toolName) && !READ_ONLY_EXCLUDED.has(toolName);
-}
-
-/**
- * BW_READ_ONLY: attivo per default. Lo spegne solo un valore esplicito "0" o "false"
- * (senza distinzione di maiuscole). Qualunque altro valore, o l'assenza, lo lascia attivo.
- */
-export function readOnlyMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  const v = (env.BW_READ_ONLY ?? '').trim().toLowerCase();
-  return !(v === '0' || v === 'false');
 }
 
 /** Annotazioni MCP standard derivate dalla classificazione. */
@@ -235,7 +296,7 @@ export function toolAnnotations(toolName: string): {
  */
 export function applyServerMode<T extends { name: string; annotations?: Record<string, unknown> }>(
   tools: readonly T[],
-  readOnly: boolean = readOnlyMode(),
+  readOnly: boolean = true,
 ): Array<T & { annotations: Record<string, unknown> }> {
   return tools
     .filter((t) => !readOnly || isReadOnlyTool(t.name))
@@ -271,7 +332,7 @@ export function focusedToolAnnotations(focusedName: string, offered: ReadonlySet
 export function applyFocusedServerMode<T extends { name: string; annotations?: Record<string, unknown> }>(
   focused: readonly T[],
   offered: ReadonlyArray<{ name: string }>,
-  readOnly: boolean = readOnlyMode(),
+  readOnly: boolean = true,
 ): Array<T & { annotations: Record<string, unknown> }> {
   const names = new Set(offered.map((t) => t.name));
   return focused
@@ -288,17 +349,25 @@ export function applyFocusedServerMode<T extends { name: string; annotations?: R
  *   `resolveFocusedCall`). Un discriminatore sconosciuto passa solo se il tool focused ha
  *   almeno una lettura: la risoluzione rispondera' con i valori ammessi;
  * - ogni altro nome e' un tool full, e passa solo se e' una lettura.
- * Un nome sconosciuto e' trattato come scrittura.
+ * Un nome sconosciuto e' trattato come scrittura. `environment` e' l'ambiente della chiamata, per il
+ * messaggio; senza, il rifiuto parla del server.
  */
 export function readOnlyRefusal(
   name: string,
   args: Record<string, unknown> | undefined,
   mode: ToolMode,
-  readOnly: boolean = readOnlyMode(),
+  readOnly: boolean = true,
+  environment?: string,
 ): string | undefined {
   if (!readOnly) return undefined;
+  const where =
+    environment === 'prod'
+      ? "environment 'prod' runs in read-only mode (PROD is always read-only)"
+      : environment
+        ? `environment '${environment}' runs in read-only mode (DEV writes only with BW_DEV_READ_ONLY=0, and never while BW_READ_ONLY is set to a true value)`
+        : 'this server runs in read-only mode';
   const refusal = (target: string) =>
-    `Tool '${target}' is a write tool and this server runs in read-only mode (BW_READ_ONLY): ` +
+    `Tool '${target}' is a write tool and ${where}: ` +
     'nothing can be created, changed, activated, checked, deleted, run or transported.';
   if (mode === 'focused') {
     if (name === DESCRIBE_TOOL) return undefined;
