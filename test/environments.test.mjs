@@ -236,7 +236,10 @@ test('stdio: DEV scrivibile e PROD: la scrittura su prod e\' rifiutata prima di 
     // elenco: scritture visibili (DEV scrive), ogni tool porta environment
     const names = tools.map((t) => t.name);
     for (const w of ['bw_activate', 'bw_delete', 'bw_write_adso']) assert.ok(names.includes(w), w);
+    assert.ok(names.includes('bw_dev_delete_request'), 'alias DEV: c\'e\' con DEV scrivibile');
     for (const t of tools) {
+      // l'alias DEV (dev-ops.ts) ha l'ambiente fisso, come gli alias PROD: niente parametro environment
+      if (t.name === 'bw_dev_delete_request') { assert.equal(t.inputSchema.properties.environment, undefined); continue; }
       assert.deepEqual(t.inputSchema.properties.environment?.enum, ['dev', 'prod'], t.name);
       assert.ok(!(t.inputSchema.required ?? []).includes('environment'), t.name);
     }

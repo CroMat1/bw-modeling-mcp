@@ -3,15 +3,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
-  ConfirmTokens, PROD_ALIASES, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, withServerErrorHint,
+  ConfirmTokens, PROD_ALIASES, allRequestsRefusal, isRedRequest, isRollbackStorage, objectAllowed, prodAliasDefinitions,
+  prodOpOf, prodOpsFromEnv, singleRequestArgs, withServerErrorHint,
 } from '../dist/prod-ops.js';
+import { DEV_ALIASES, devAliasDefinitions } from '../dist/dev-ops.js';
 
 const PROD = { BW_PROD_URL: 'http://127.0.0.1:9', BW_PROD_USER: 'u', BW_PROD_PASSWORD: 'p', BW_ALLOWED_ENVS: 'prod' };
-const ALL_OPS = { BW_PROD_OPS: 'start_chain,restart_step,run_dtp' };
+const ALL_OPS = { BW_PROD_OPS: 'start_chain,restart_step,run_dtp,delete_request' };
+const DEV_RW = { BW_DEV_URL: 'http://127.0.0.1:9', BW_DEV_USER: 'u', BW_DEV_PASSWORD: 'p', BW_DEV_READ_ONLY: '0', BW_ALLOWED_ENVS: 'dev' };
+const TSN = '20261214091300000001000';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const entry = path.join(root, 'dist', 'stdio.js');
@@ -39,7 +44,9 @@ function probe(extraEnv, calls = []) {
     const nextCall = () => {
       const i = results.length;
       if (i >= calls.length) return done();
-      send({ jsonrpc: '2.0', id: 100 + i, method: 'tools/call', params: { name: calls[i].name, arguments: calls[i].arguments ?? {} } });
+      // una chiamata puo' dipendere dalle risposte di prima (il confirm_token della prova)
+      const call = typeof calls[i] === 'function' ? calls[i](results) : calls[i];
+      send({ jsonrpc: '2.0', id: 100 + i, method: 'tools/call', params: { name: call.name, arguments: call.arguments ?? {} } });
     };
     child.stderr.on('data', (c) => { stderr += c; });
     child.stdout.on('data', (chunk) => {
@@ -98,7 +105,7 @@ test('BW_PROD_OPS_OBJECTS: nomi esatti e prefissi con *', () => {
 });
 
 test('alias: nomi bw_prod_*, schema del base piu\' dry_run e confirm_token, distruttivi', () => {
-  assert.deepEqual([...PROD_ALIASES].sort(), ['bw_prod_restart_process_chain_step', 'bw_prod_run_dtp', 'bw_prod_start_process_chain']);
+  assert.deepEqual([...PROD_ALIASES].sort(), ['bw_prod_delete_request', 'bw_prod_restart_process_chain_step', 'bw_prod_run_dtp', 'bw_prod_start_process_chain']);
   assert.equal(prodOpOf('bw_prod_run_dtp'), 'run_dtp');
   assert.equal(prodOpOf('bw_run_dtp'), undefined);
   const base = [{ name: 'bw_run_dtp', description: 'Run.', inputSchema: { type: 'object', properties: { dtp_name: { type: 'string' } }, required: ['dtp_name'] } }];
@@ -163,6 +170,7 @@ test('con BW_PROD_OPS i tool base restano rifiutati su PROD, anche quelli accesi
     { name: 'bw_restart_process_chain_step', arguments: { environment: 'prod', chain_id: 'C', log_id: 'L' } },
     { name: 'bw_start_process_chain', arguments: { environment: 'prod', name: 'C' } },
     { name: 'bw_run_dtp', arguments: { environment: 'prod', dtp_name: 'D' } },
+    { name: 'bw_delete_request', arguments: { environment: 'prod', request_tsn: TSN, storage: 'AQ', target: 'T' } },
     { name: 'bw_activate', arguments: { environment: 'prod', object_type: 'ADSO', object_name: 'X' } },
   ];
   for (const env of [{ ...PROD, ...ALL_OPS }, { ...PROD, ...ALL_OPS, BW_TOOL_MODE: 'full' }]) {
@@ -212,4 +220,204 @@ test('un errore 5xx dopo la chiamata vera dice di rileggere lo stato prima di ri
   assert.equal(withServerErrorHint('start_chain', e403), e403);
   const ok = { content: [{ type: 'text', text: 'Repair triggered [success] HTTP 500 nel testo ma non errore' }] };
   assert.equal(withServerErrorHint('restart_step', ok), ok);
+});
+
+// ── una request sola: bw_prod_delete_request e bw_dev_delete_request ──────────
+
+const DELETE_BASE = [{
+  name: 'bw_delete_request', description: 'Delete load requests.',
+  inputSchema: { type: 'object', properties: { request_tsn: {}, storage: {}, target: {}, target_type: {}, all_requests: {} }, required: [] },
+}];
+
+test('delete_request: alias PROD e DEV senza all_requests, request, storage e target obbligatori', () => {
+  const [prod] = prodAliasDefinitions(DELETE_BASE, prodOpsFromEnv({ BW_PROD_OPS: 'delete_request' }));
+  assert.equal(prod.name, 'bw_prod_delete_request');
+  assert.equal(prodOpOf('bw_prod_delete_request'), 'delete_request');
+  assert.deepEqual(Object.keys(prod.inputSchema.properties).sort(), ['confirm_token', 'dry_run', 'request_tsn', 'storage', 'target', 'target_type']);
+  assert.deepEqual(prod.inputSchema.required, ['request_tsn', 'storage', 'target']);
+  assert.match(prod.description, /only a red/);
+  assert.equal(prod.annotations.destructiveHint, true);
+  const [dev] = devAliasDefinitions(DELETE_BASE);
+  assert.deepEqual(DEV_ALIASES, ['bw_dev_delete_request']);
+  assert.equal(dev.name, 'bw_dev_delete_request');
+  assert.deepEqual(Object.keys(dev.inputSchema.properties).sort(), ['request_tsn', 'storage', 'target', 'target_type']);
+  assert.deepEqual(dev.inputSchema.required, ['request_tsn', 'storage', 'target']);
+  assert.deepEqual(devAliasDefinitions([]), [], 'senza il tool base (piattaforma) niente alias DEV');
+});
+
+test('delete_request: all_requests rifiutato, argomenti controllati, rossa, rollback', () => {
+  assert.match(allRequestsRefusal('bw_dev_delete_request', { all_requests: false }), /one request only/);
+  assert.equal(allRequestsRefusal('bw_dev_delete_request', { request_tsn: TSN }), undefined);
+  assert.deepEqual(singleRequestArgs({ request_tsn: ` ${TSN} `, storage: 'atat', target: 'iobj_x', target_type: 'iobj' }),
+    { requestTsn: TSN, storage: 'ATAT', target: 'IOBJ_X', targetType: 'IOBJ' });
+  assert.equal(singleRequestArgs({ request_tsn: TSN, storage: 'AQ', target: 'A' }).targetType, 'ADSO');
+  assert.throws(() => singleRequestArgs({ request_tsn: '123', storage: 'AQ', target: 'A' }), /23-digit/);
+  assert.throws(() => singleRequestArgs({ request_tsn: TSN, target: 'A' }), /storage is required/);
+  assert.throws(() => singleRequestArgs({ request_tsn: TSN, storage: 'AQ' }), /target is required/);
+  assert.ok(isRedRequest('RR', 'G'));
+  assert.ok(isRedRequest('Y', 'R'));
+  assert.ok(!isRedRequest('GG', 'G'));
+  assert.ok(!isRedRequest(undefined, undefined));
+  assert.ok(isRollbackStorage('ATAT') && isRollbackStorage('AX') && isRollbackStorage('AT'));
+  assert.ok(!isRollbackStorage('AQ'));
+  const e500 = { content: [{ type: 'text', text: 'Error: HTTP 500' }], isError: true };
+  assert.match(withServerErrorHint('delete_request', e500).content[1].text, /requests of the target.*no longer red/s);
+});
+
+test('bw_prod_delete_request: all_requests e argomenti sbagliati rifiutati prima di BW, la prova legge lo stato', async () => {
+  const { tools, results } = await probe({ ...PROD, ...ALL_OPS, BW_PROD_OPS_OBJECTS: 'ADSO_OK*' }, [
+    { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'ADSO_OK1', all_requests: true, dry_run: true } },
+    { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'ALTRO', dry_run: true } },
+    { name: 'bw_prod_delete_request', arguments: { request_tsn: 'x', storage: 'AQ', target: 'ADSO_OK1', dry_run: true } },
+    // ammessa: arriva alla lettura della request, che fallisce sulla rete (nessun SAP): mai un token, mai una cancellazione
+    { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'ADSO_OK1', dry_run: true } },
+    { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'ADSO_OK1', confirm_token: 'abc' } },
+  ]);
+  const alias = tools.find((t) => t.name === 'bw_prod_delete_request');
+  assert.ok(alias && !alias.inputSchema.properties.all_requests && !alias.inputSchema.properties.environment);
+  assert.match(textOf(results[0]), /one request only/);
+  assert.match(textOf(results[1]), /not among the objects admitted/);
+  assert.ok(failed(results[2]));
+  assert.match(textOf(results[2]), /23-digit/);
+  for (const r of results.slice(3)) {
+    assert.ok(failed(r));
+    assert.doesNotMatch(textOf(r), /confirm_token:/);
+    assert.match(textOf(r), /environment: prod/);
+  }
+});
+
+test('DEV scrivibile: bw_dev_delete_request elencato senza environment, mai all_requests, mai PROD', async () => {
+  const { tools, instructions, results } = await probe(DEV_RW, [
+    { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'A', all_requests: true } },
+    { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'A', environment: 'prod' } },
+    { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, target: 'A' } },
+    // completa: arriva al tool base, che fallisce sulla rete (nessun SAP)
+    { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'A' } },
+  ]);
+  const alias = tools.find((t) => t.name === 'bw_dev_delete_request');
+  assert.ok(alias, 'alias DEV elencato');
+  assert.equal(alias.inputSchema.properties.environment, undefined);
+  assert.equal(alias.inputSchema.properties.all_requests, undefined);
+  assert.match(instructions, /bw_dev_delete_request/);
+  assert.match(textOf(results[0]), /one request only/);
+  assert.match(textOf(results[1]), /DEV only/);
+  assert.match(textOf(results[2]), /storage is required/);
+  assert.ok(failed(results[3]));
+  assert.doesNotMatch(textOf(results[3]), /read-only|one request only|required/);
+  assert.match(textOf(results[3]), /environment: dev/);
+});
+
+test('DEV in sola lettura: nessun alias DEV, e chiamarlo e\' un rifiuto', async () => {
+  for (const env of [{ ...DEV_RW, BW_DEV_READ_ONLY: '' }, { ...DEV_RW, BW_READ_ONLY: '1' }]) {
+    const { tools, results } = await probe(env, [
+      { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'A' } },
+    ]);
+    assert.ok(!tools.some((t) => t.name === 'bw_dev_delete_request'));
+    assert.ok(failed(results[0]));
+    assert.match(textOf(results[0]), /read-only/);
+  }
+});
+
+test('alias DEV senza DEV configurato: rifiuto, nessun ripiego su PROD', async () => {
+  const { tools, results } = await probe({ ...PROD, ...ALL_OPS }, [
+    { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'AQ', target: 'A' } },
+  ]);
+  assert.ok(!tools.some((t) => t.name === 'bw_dev_delete_request'));
+  assert.ok(failed(results[0]));
+  assert.doesNotMatch(textOf(results[0]), /environment: prod/);
+});
+
+// ── contro un BW finto in locale: prova, token, cancellazione ────────────────
+
+/** Un BW finto: token CSRF, elenco delle request del provider, cancellazione. Registra ogni POST. */
+function fakeBw(rows) {
+  const posts = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      if (String(req.headers['x-csrf-token'] ?? '').toLowerCase() === 'fetch') {
+        res.writeHead(200, { 'x-csrf-token': 'TOKEN1', 'content-type': 'application/json' });
+        return res.end('{}');
+      }
+      if (req.method === 'GET' && req.url.startsWith('/sap/bc/http/sap/bw4/v1/manage/requests?')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(rows));
+      }
+      if (req.method === 'POST') {
+        posts.push({ url: req.url, body });
+        if (req.url === '/sap/bc/http/sap/bw4/v1/manage/requests/delete') {
+          const asked = JSON.parse(body).requests;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ status: 'OK', successfulRequests: asked, failedRequests: [] }));
+        }
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, posts, url: `http://127.0.0.1:${server.address().port}` })));
+}
+
+const tokenOf = (msg) => (textOf(msg).match(/confirm_token: ([0-9a-f]+)/) ?? [])[1];
+
+test('bw_prod_delete_request su un BW finto: rossa = prova, token, una sola cancellazione; verde = rifiuto', async () => {
+  const red = { requestTsn: TSN, requestTsnExternal: 'DTPR_X', storage: 'AQ', requestStatus: 'RR', lastProcessStatus: 'R', records: 0 };
+  const green = { requestTsn: '20261214091300000002000', storage: 'AQ', requestStatus: 'GG', lastProcessStatus: 'G', records: 10 };
+  const fake = await fakeBw([red, green]);
+  try {
+    const args = { request_tsn: TSN, storage: 'AQ', target: 'ADSO_A' };
+    const { results } = await probe({ ...PROD, BW_PROD_URL: fake.url, BW_PROD_OPS: 'delete_request' }, [
+      { name: 'bw_prod_delete_request', arguments: { ...args, request_tsn: green.requestTsn, dry_run: true } },
+      { name: 'bw_prod_delete_request', arguments: { ...args, dry_run: true } },
+      { name: 'bw_prod_delete_request', arguments: args },
+      (r) => ({ name: 'bw_prod_delete_request', arguments: { ...args, confirm_token: tokenOf(r[1]) } }),
+      (r) => ({ name: 'bw_prod_delete_request', arguments: { ...args, confirm_token: tokenOf(r[1]) } }),
+    ]);
+    assert.ok(failed(results[0]));
+    assert.match(textOf(results[0]), /is not red/);
+    assert.ok(!failed(results[1]), textOf(results[1]));
+    assert.match(textOf(results[1]), /DRY RUN: nothing was run/);
+    assert.match(textOf(results[1]), /Would DELETE load request/);
+    assert.ok(tokenOf(results[1]));
+    assert.match(textOf(results[2]), /confirm_token is missing/);
+    assert.ok(!failed(results[3]), textOf(results[3]));
+    assert.match(textOf(results[3]), /Deletion started/);
+    assert.match(textOf(results[4]), /already used/, 'il token vale una volta sola');
+    assert.equal(fake.posts.length, 1, 'una sola POST: la cancellazione confermata');
+    assert.deepEqual(JSON.parse(fake.posts[0].body).requests, [{ request: TSN, storage: 'AQ' }]);
+  } finally {
+    fake.server.close();
+  }
+});
+
+test('bw_prod_delete_request su storage di InfoObject: la prova dice rollback', async () => {
+  const red = { requestTsn: TSN, storage: 'ATAT', requestStatus: 'RR', lastProcessStatus: 'R' };
+  const fake = await fakeBw([red]);
+  try {
+    const { results } = await probe({ ...PROD, BW_PROD_URL: fake.url, BW_PROD_OPS: 'delete_request' }, [
+      { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'ATAT', target: 'IOBJ_A', target_type: 'IOBJ', dry_run: true } },
+      { name: 'bw_prod_delete_request', arguments: { request_tsn: TSN, storage: 'ATTE', target: 'IOBJ_A', target_type: 'IOBJ', dry_run: true } },
+    ]);
+    assert.match(textOf(results[0]), /ROLL BACK/);
+    assert.match(textOf(results[1]), /not found among the latest/, 'storage diverso: non e\' la stessa request');
+    assert.equal(fake.posts.length, 0);
+  } finally {
+    fake.server.close();
+  }
+});
+
+test('bw_dev_delete_request su un BW finto: una cancellazione, senza prova', async () => {
+  const fake = await fakeBw([]);
+  try {
+    const { results } = await probe({ ...DEV_RW, BW_DEV_URL: fake.url }, [
+      { name: 'bw_dev_delete_request', arguments: { request_tsn: TSN, storage: 'aq', target: 'adso_a' } },
+    ]);
+    assert.ok(!failed(results[0]), textOf(results[0]));
+    assert.match(textOf(results[0]), /environment: dev/);
+    assert.equal(fake.posts.length, 1);
+    assert.deepEqual(JSON.parse(fake.posts[0].body).requests, [{ request: TSN, storage: 'AQ' }]);
+  } finally {
+    fake.server.close();
+  }
 });

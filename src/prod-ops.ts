@@ -1,15 +1,22 @@
-// Esecuzioni PROD: avvio di una process chain, ripetizione di un passo fallito, run di un DTP.
+// Esecuzioni PROD: avvio di una process chain, ripetizione di un passo fallito, run di un DTP, cancellazione
+// di una request rossa.
 //
 // PROD resta in sola lettura (environments.ts, regola 1): i tool base (`bw_start_process_chain`,
-// `bw_restart_process_chain_step`, `bw_run_dtp`) con environment="prod" sono rifiutati come sempre.
-// Queste tre esecuzioni passano SOLO da alias col nome proprio (`bw_prod_*`, come gli alias `dsp_prod_*`
-// del server DSP), cosi' i permessi di Claude Code, i divieti delle skill e quelli degli agenti li
-// governano per nome. Ogni altra scrittura resta chiusa su PROD, anche con questi alias accesi.
+// `bw_restart_process_chain_step`, `bw_run_dtp`, `bw_delete_request`) con environment="prod" sono rifiutati
+// come sempre. Queste esecuzioni passano SOLO da alias col nome proprio (`bw_prod_*`, come gli alias
+// `dsp_prod_*` del server DSP), cosi' i permessi di Claude Code, i divieti delle skill e quelli degli agenti
+// li governano per nome. Ogni altra scrittura resta chiusa su PROD, anche con questi alias accesi.
 //
-// Accensione: BW_PROD_OPS = elenco separato da virgole di start_chain, restart_step, run_dtp (la scrive il
-// lanciatore di sphera dal profilo del progetto). Valore sconosciuto: errore di configurazione, il server non
-// parte. Facoltativa BW_PROD_OPS_OBJECTS: le sole chain e i soli DTP ammessi (nomi esatti, o prefisso con `*`
-// finale); vuota = tutti. Solo stdio: un'istanza HTTP (identita' da XSUAA) non li offre.
+// Accensione: BW_PROD_OPS = elenco separato da virgole di start_chain, restart_step, run_dtp, delete_request
+// (la scrive il lanciatore di sphera dal profilo del progetto). Valore sconosciuto: errore di configurazione,
+// il server non parte. Facoltativa BW_PROD_OPS_OBJECTS: le sole chain, i soli DTP e i soli provider (target
+// di delete_request) ammessi (nomi esatti, o prefisso con `*` finale); vuota = tutti. Solo stdio: un'istanza
+// HTTP (identita' da XSUAA) non li offre.
+//
+// delete_request (14/12/2026): una request sola, mai `all_requests` (il server lo rifiuta anche se arriva);
+// su PROD solo una request rossa del provider indicato, letta nella prova. Su storage di attivazione o di
+// InfoObject (AX, AT*) BW non cancella ma fa il rollback, che annulla anche le attivazioni successive: la
+// prova lo dice. Lo stesso schema ridotto serve all'alias DEV `bw_dev_delete_request` (dev-ops.ts).
 //
 // Protezioni di ogni chiamata, nel server:
 // 1. `dry_run: true` legge lo stato (la chain non gira gia', il passo e' ancora fallito, il DTP esiste) e
@@ -28,6 +35,7 @@ export const PROD_OPS = {
   start_chain: { alias: 'bw_prod_start_process_chain', base: 'bw_start_process_chain', object: 'name' },
   restart_step: { alias: 'bw_prod_restart_process_chain_step', base: 'bw_restart_process_chain_step', object: 'chain_id' },
   run_dtp: { alias: 'bw_prod_run_dtp', base: 'bw_run_dtp', object: 'dtp_name' },
+  delete_request: { alias: 'bw_prod_delete_request', base: 'bw_delete_request', object: 'target' },
 } as const;
 
 export type ProdOp = keyof typeof PROD_OPS;
@@ -90,13 +98,95 @@ const GUARD_PROPERTIES = {
   },
 };
 
+// ── una request sola (bw_prod_delete_request, bw_dev_delete_request) ─────────
+
+/**
+ * Lo schema degli alias che cancellano una request: quello di `bw_delete_request` senza `all_requests`, con
+ * request, storage e provider obbligatori (il provider serve a leggere la request nella prova e a dire quali
+ * request un rollback si porta via).
+ */
+export const SINGLE_REQUEST_SCHEMA = {
+  type: 'object',
+  properties: {
+    request_tsn: {
+      type: 'string',
+      description: 'The 23-digit TSN of the one request to delete, from bw_list_requests ("TSN" line).',
+    },
+    storage: {
+      type: 'string',
+      description:
+        'Storage area of the request, from the "Storage" line of bw_list_requests: AQ (load request, deleted), ' +
+        'AX/AT (aDSO activation request) or ATAT/ATTE/ATHI (InfoObject attributes, texts, hierarchies): these are ' +
+        'rolled back, which also undoes every later activation of the same storage.',
+    },
+    target: {
+      type: 'string',
+      description: 'Technical name of the InfoProvider or InfoObject the request belongs to.',
+    },
+    target_type: {
+      type: 'string',
+      description: 'Type of target: "ADSO" (default) or "IOBJ" for an InfoObject.',
+    },
+  },
+  required: ['request_tsn', 'storage', 'target'],
+};
+
+export const SINGLE_REQUEST_DESCRIPTION =
+  'Delete ONE request of an InfoProvider or InfoObject, as the request monitor does: a load request (AQ) is ' +
+  'deleted with its data; an activation request (AX, AT) and every InfoObject request (ATAT, ATTE, ATHI) is ' +
+  'rolled back instead, which also undoes every LATER activation of the same storage and removes the load ' +
+  'request underneath. BW removes a master data request only when it failed. Never all requests at once: ' +
+  'all_requests is not offered. Asynchronous: confirm with bw_list_requests.';
+
+/** `all_requests` non c'e' negli alias: se arriva lo stesso, e' un rifiuto, non un argomento ignorato. */
+export function allRequestsRefusal(alias: string, args: Record<string, unknown>): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(args, 'all_requests')) return undefined;
+  return `Tool '${alias}' deletes one request only: all_requests is not offered. Nothing was sent to BW.`;
+}
+
+/** Gli argomenti della cancellazione, controllati prima di contattare BW. */
+export function singleRequestArgs(args: Record<string, unknown>): {
+  requestTsn: string; storage: string; target: string; targetType: string;
+} {
+  const tsn = typeof args.request_tsn === 'string' ? args.request_tsn.trim() : '';
+  if (!/^\d{23}$/.test(tsn)) {
+    throw new Error(`request_tsn must be the 23-digit request TSN from bw_list_requests, got ${JSON.stringify(args.request_tsn)}.`);
+  }
+  const storage = typeof args.storage === 'string' ? args.storage.trim().toUpperCase() : '';
+  if (!/^[A-Z]{2,4}$/.test(storage)) {
+    throw new Error('storage is required: the "Storage" line of bw_list_requests (AQ, AX, AT, ATAT, ATTE, ATHI).');
+  }
+  const target = typeof args.target === 'string' ? args.target.trim().toUpperCase() : '';
+  if (!target) throw new Error('target is required: the InfoProvider or InfoObject the request belongs to.');
+  const targetType = typeof args.target_type === 'string' && args.target_type.trim() ? args.target_type.trim().toUpperCase() : 'ADSO';
+  return { requestTsn: tsn, storage, target, targetType };
+}
+
+/** AX e AT* (anche gli storage degli InfoObject): BW fa il rollback, non la cancellazione. */
+export function isRollbackStorage(storage: string): boolean {
+  return storage === 'AX' || storage.startsWith('AT');
+}
+
+/**
+ * Rossa: lo stato della request comincia per R, oppure l'ultimo processo e' rosso. Gli stati della request sono
+ * i codici del dominio rspm_request_status (N, GG, GR, YG, RR, YR, RG, U, Y, X); la prova riporta anche il testo.
+ */
+export function isRedRequest(requestStatus: string | undefined, lastProcessStatus: string | undefined): boolean {
+  return (requestStatus ?? '').trim().toUpperCase().startsWith('R') || (lastProcessStatus ?? '').trim().toUpperCase().startsWith('R');
+}
+
+const ALIAS_SCHEMA: Partial<Record<ProdOp, { description: string; inputSchema: ToolDef['inputSchema'] }>> = {
+  delete_request: { description: `${SINGLE_REQUEST_DESCRIPTION} On PROD only a red (failed) request is admitted.`, inputSchema: SINGLE_REQUEST_SCHEMA },
+};
+
 /** Le definizioni degli alias accesi, copiate dai tool base: stesso schema piu' dry_run e confirm_token, niente environment. */
 export function prodAliasDefinitions<T extends ToolDef>(base: readonly T[], cfg: ProdOpsConfig): ToolDef[] {
   const out: ToolDef[] = [];
   for (const op of PROD_OP_KEYS) {
     if (!cfg.ops.has(op)) continue;
-    const def = base.find((t) => t.name === PROD_OPS[op].base);
-    if (!def) continue;
+    const found = base.find((t) => t.name === PROD_OPS[op].base);
+    if (!found) continue;
+    const def = { ...found, ...(ALIAS_SCHEMA[op] ?? {}) };
     const scope = cfg.objects ? ` Only these objects are admitted: ${cfg.objects.join(', ')}.` : '';
     out.push({
       name: PROD_OPS[op].alias,
@@ -173,11 +263,15 @@ export function withServerErrorHint(op: ProdOp, result: ToolResult): ToolResult 
   if (!result.isError) return result;
   const text = result.content.map((c) => c.text).join('\n');
   if (!SERVER_ERROR.test(text)) return result;
-  const what = op === 'run_dtp' ? 'the DTP requests' : 'the process chain log';
+  const what = op === 'run_dtp' ? 'the DTP requests' : op === 'delete_request' ? 'the requests of the target' : 'the process chain log';
+  const guard =
+    op === 'delete_request'
+      ? 'A new dry_run refuses a request that is gone or no longer red.'
+      : 'A new dry_run refuses a chain that is already running.';
   const hint =
     `\n\nThe system answered with a server error, but the ${PROD_OPS[op].alias} call may have started anyway ` +
     `(seen with SAP: HTTP 500 MESSAGE_TYPE_UNKNOWN, chain active right after). Do NOT retry: first re-read ${what} ` +
-    `with bw_monitor (environment prod). A new dry_run refuses a chain that is already running.`;
+    `with bw_monitor (environment prod). ${guard}`;
   return { ...result, content: [...result.content, { type: 'text' as const, text: hint }] };
 }
 
@@ -199,6 +293,37 @@ async function lastChainLog(client: BwClient, chain: string): Promise<{ found: b
   const rows = (JSON.parse(res.body) as { d?: { results?: Record<string, unknown>[] } }).d?.results ?? [];
   if (rows.length === 0) return { found: false, logId: '' };
   return { found: true, logId: String(rows[0]['logId'] ?? '').trim() };
+}
+
+/** Quante delle ultime request del provider legge la prova per trovare quella da cancellare. */
+export const REQUEST_LOOKUP_TOP = 200;
+
+interface RequestRow {
+  requestTsn?: string;
+  requestTsnExternal?: string;
+  storage?: string;
+  requestStatus?: string;
+  lastProcessStatus?: string;
+  statusTooltip?: string;
+  records?: number;
+  lastTimeStamp?: string;
+}
+
+/** La request fra le ultime del provider, nello storage dato (stessa lettura di bw_list_requests), o undefined. */
+async function findRequestOfTarget(
+  client: BwClient, requestTsn: string, storage: string, target: string, targetType: string,
+): Promise<RequestRow | undefined> {
+  const url =
+    '/sap/bc/http/sap/bw4/v1/manage/requests' +
+    `?tlogo=${encodeURIComponent(targetType.toLowerCase())}` +
+    `&datatarget=${encodeURIComponent(target.toLowerCase())}` +
+    `&storage=${encodeURIComponent(storage)}` +
+    `&latestrequests=${REQUEST_LOOKUP_TOP}&top=${REQUEST_LOOKUP_TOP}` +
+    '&status=N,GG,GR,YG,RR,YR,RG,U,Y,X';
+  // Ogni GET della famiglia manage vuole Content-Type: application/json anche senza corpo (request_monitor.ts).
+  const res = await client.rawGet(url, { 'Content-Type': 'application/json', Accept: '*/*' });
+  const rows = JSON.parse(res.body) as RequestRow[];
+  return rows.find((r) => (r.requestTsn ?? '').trim() === requestTsn && (r.storage ?? '').trim().toUpperCase() === storage);
 }
 
 function required(args: Record<string, unknown>, key: string): string {
@@ -242,6 +367,37 @@ export async function prodPreflight(op: ProdOp, client: BwClient, args: Record<s
         `Step status now: ${step.statusText || step.status}. The chain then continues from this step along its success links.`,
       ],
       snapshot: `step|${chain}|${log}|${step.processId}|${step.instance}|${step.status}`,
+    };
+  }
+  if (op === 'delete_request') {
+    const { requestTsn, storage, target, targetType } = singleRequestArgs(args);
+    const found = await findRequestOfTarget(client, requestTsn, storage, target, targetType);
+    if (!found) {
+      throw new Error(
+        `Request ${requestTsn} (${storage}) not found among the latest ${REQUEST_LOOKUP_TOP} requests of ` +
+        `${target} (${targetType}) in PROD. Check request, storage, target and target_type with bw_list_requests.`,
+      );
+    }
+    const status = `request status ${found.requestStatus ?? '?'}, last process ${found.lastProcessStatus ?? '?'}` +
+      (found.statusTooltip ? ` (${found.statusTooltip})` : '');
+    if (!isRedRequest(found.requestStatus, found.lastProcessStatus)) {
+      throw new Error(
+        `Request ${requestTsn} of ${target} is not red (${status}). On PROD only a red (failed) request can be ` +
+        'deleted: nothing was sent to BW.',
+      );
+    }
+    const action = isRollbackStorage(storage)
+      ? `Would ROLL BACK request ${requestTsn} (${storage}) of ${target} in PROD: BW undoes it and every LATER activation ` +
+        'of the same storage, with the load requests underneath.'
+      : `Would DELETE load request ${requestTsn} (${storage}) of ${target} in PROD, with the data it brought in.`;
+    return {
+      summary: [
+        action,
+        `State now: red, ${status}; ${found.records ?? '?'} records, ${found.lastTimeStamp ?? 'no timestamp'}` +
+          `${found.requestTsnExternal ? `, ${found.requestTsnExternal}` : ''}.`,
+        'Asynchronous: after the run, confirm with bw_monitor (list_requests on the target).',
+      ],
+      snapshot: `request|${target}|${targetType}|${requestTsn}|${storage}|${found.requestStatus ?? ''}|${found.lastProcessStatus ?? ''}`,
     };
   }
   const dtp = required(args, 'dtp_name');

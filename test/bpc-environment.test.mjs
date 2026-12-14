@@ -46,6 +46,8 @@ test('BPF: lo schema ha bpc_environment (obbligatorio) e environment resta il si
   }
   for (const t of tools) {
     assert.ok(!(t.inputSchema.required ?? []).includes('environment'), `${t.name}: environment obbligatorio`);
+    // l'alias DEV (dev-ops.ts) ha l'ambiente fisso, come gli alias PROD: niente parametro environment
+    if (t.name === 'bw_dev_delete_request') { assert.equal(t.inputSchema.properties.environment, undefined); continue; }
     assert.deepEqual(t.inputSchema.properties.environment.enum, ['dev', 'prod'], t.name);
   }
 });

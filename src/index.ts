@@ -182,7 +182,8 @@ import { bwCreatePlanningFilter, bwUpdatePlanningFilter, type CreatePlanningFilt
 import { bwListProcessChainRuns, bwGetProcessChainRunDetail, bwListProcessChainLastStatus } from './tools/process_chain_monitor.js';
 import { bwCreateProcessChain, bwUpdateProcessChain, bwActivateProcessChain, bwAddProcessChainErrorLinks, bwSwapProcessChainDtp, bwAppendProcessChainDtp, bwAddProcessChainProgram, bwAddProcessChainDecision, bwAddProcessChainPlanningSwitch, bwAddProcessChainEdge, bwRemoveProcessChainEdge, bwRemoveProcessChainStep, bwCreateDecisionVariant, CreateProcessChainParams, UpdateProcessChainParams, EdgeDef, EdgeStatus, TriggerEventConfig } from './tools/processchain_write.js';
 import { bwStartProcessChain, bwRestartProcessChainStep, MAX_WAIT_SECONDS } from './tools/process_chain_run.js';
-import { ConfirmTokens, PROD_OPS, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, prodPreflight, withServerErrorHint, type ProdOp } from './prod-ops.js';
+import { ConfirmTokens, PROD_OPS, allRequestsRefusal, objectAllowed, prodAliasDefinitions, prodOpOf, prodOpsFromEnv, prodPreflight, singleRequestArgs, withServerErrorHint, type ProdOp } from './prod-ops.js';
+import { DEV_DELETE_REQUEST, devAliasDefinitions } from './dev-ops.js';
 import { bwCreateTransportTask } from './tools/transport.js';
 import { bwListBpfTemplates, bwListBpfTemplateVersions, bwGetBpfTemplate, bwGetBpfReportVariables, bwListBpfWebApplications } from './tools/bpf.js';
 import {
@@ -11225,6 +11226,7 @@ function buildInstructions(): string {
       ? ['', 'PROD is read-only: the write tools are listed for dev and refused with environment="prod".']
       : ['', 'READ-ONLY MODE: every environment of this server is read-only (PROD always; DEV unless BW_DEV_READ_ONLY=0). Only tools that read are exposed; nothing can be created, changed, activated, deleted, run or transported.']),
     ...prodOpsInstructions(cfg),
+    ...devOpsInstructions(cfg),
     ...(toolMode() === 'focused'
       ? [
           '',
@@ -11410,6 +11412,10 @@ async function handleProdOp(
   cfg: EnvironmentsConfig,
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   const { alias, base, object } = PROD_OPS[op];
+  if (op === 'delete_request') {
+    const refused = allRequestsRefusal(alias, args);
+    if (refused) throw new McpError(ErrorCode.InvalidParams, refused);
+  }
   const active = activeProdOps(cfg);
   if (!active.ops.has(op)) {
     throw new McpError(
@@ -11457,6 +11463,70 @@ async function handleProdOp(
     .then((result) => stampEnvironment(result, 'prod', false));
 }
 
+// ── Alias DEV (bw_dev_delete_request, dev-ops.ts) ─────────────────────────────
+
+/** DEV ammesso, configurato e scrivibile, server stdio: l'unico caso in cui l'alias DEV c'e'. */
+function devWritable(cfg: EnvironmentsConfig): boolean {
+  const dev = cfg.states.dev;
+  return !cfg.http && dev.allowed && Boolean(dev.system) && !dev.readOnly;
+}
+
+function devAliasTools(cfg: EnvironmentsConfig): Array<Record<string, unknown>> {
+  if (!devWritable(cfg)) return [];
+  const bases = filterToolsByPlatform(TOOL_DEFINITIONS, cachedPlatform('dev')) as ToolDefinition[];
+  return devAliasDefinitions(bases) as unknown as Array<Record<string, unknown>>;
+}
+
+function devOpsInstructions(cfg: EnvironmentsConfig): string[] {
+  if (!devWritable(cfg)) return [];
+  return [
+    '',
+    `On DEV one request is deleted with ${DEV_DELETE_REQUEST.alias} (environment fixed to dev): never all requests at once.`,
+  ];
+}
+
+/** La cancellazione di una request su DEV: ambiente dev, niente all_requests, argomenti completi, poi il tool base. */
+async function handleDevDeleteRequest(
+  requested: unknown,
+  args: Record<string, unknown>,
+  extra: { authInfo?: AuthInfo },
+  cfg: EnvironmentsConfig,
+): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
+  const { alias, base } = DEV_DELETE_REQUEST;
+  const refused = allRequestsRefusal(alias, args);
+  if (refused) throw new McpError(ErrorCode.InvalidParams, refused);
+  if (!isOmitted(requested) && String(requested).trim().toLowerCase() !== 'dev') {
+    throw new McpError(ErrorCode.InvalidParams, `Tool '${alias}' runs on DEV only: omit environment. Nothing was sent to BW.`);
+  }
+  if (cfg.http) {
+    throw new McpError(ErrorCode.InvalidRequest, `Tool '${alias}' is offered over stdio only. Nothing was sent to BW.`);
+  }
+  const selection = selectEnvironment(cfg, 'dev');
+  if (!selection.ok) throw new McpError(ErrorCode.InvalidParams, selection.message);
+  const state = selection.state;
+  if (state.readOnly) {
+    throw new McpError(
+      ErrorCode.InvalidRequest,
+      `Tool '${alias}' needs a writable DEV, and DEV is read-only on this server (BW_DEV_READ_ONLY, BW_READ_ONLY). Nothing was sent to BW.`,
+    );
+  }
+  let baseArgs: Record<string, unknown>;
+  try {
+    const a = singleRequestArgs(args);
+    baseArgs = { request_tsn: a.requestTsn, storage: a.storage, target: a.target, target_type: a.targetType };
+  } catch (err) {
+    throw new McpError(ErrorCode.InvalidParams, `${(err as Error).message} Nothing was sent to BW.`);
+  }
+  return withEnvironmentClient(state, async () =>
+    handleToolCall({ params: { name: base, arguments: baseArgs } }, extra, { readOnly: false, state }))
+    .catch((err: unknown) => {
+      if (err instanceof McpError) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      return { content: [{ type: 'text' as const, text: `Error: ${message}` }], isError: true };
+    })
+    .then((result) => stampEnvironment(result, 'dev', false));
+}
+
 /**
  * Build an MCP server with every tool registered.
  *
@@ -11497,7 +11567,8 @@ export function createServer(): Server {
     // read-only gate too (bw_check is not read-only here, whatever its scope).
     const titled = tools.map((t) => ({ ...t, title: titleFor(t.name) }));
     // Gli alias PROD (prod-ops.ts) hanno l'ambiente fisso: niente parametro environment.
-    return { tools: [...withEnvironmentParameter(titled, cfg), ...prodAliasTools(cfg)] };
+    // Lo stesso per l'alias DEV (dev-ops.ts), che c'e' solo con DEV scrivibile.
+    return { tools: [...withEnvironmentParameter(titled, cfg), ...prodAliasTools(cfg), ...devAliasTools(cfg)] };
   });
 
   server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
@@ -11518,6 +11589,8 @@ export function createServer(): Server {
       // Esecuzioni PROD: solo dagli alias bw_prod_*, con prova, token e rilettura (prod-ops.ts).
       const op = prodOpOf(name);
       if (op) return handleProdOp(op, requested, args, extra, cfg);
+      // Cancellazione di una request su DEV: solo dall'alias, mai all_requests (dev-ops.ts).
+      if (name === DEV_DELETE_REQUEST.alias) return handleDevDeleteRequest(requested, args, extra, cfg);
 
       // Ambiente: quello chiesto o il default; non ammesso o non configurato e' un rifiuto, mai
       // un ripiego sull'altro sistema.
