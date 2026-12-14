@@ -309,10 +309,14 @@ interface RequestRow {
   lastTimeStamp?: string;
 }
 
-/** La request fra le ultime del provider, nello storage dato (stessa lettura di bw_list_requests), o undefined. */
+/**
+ * Le ultime request del provider nello storage dato (stessa lettura di bw_list_requests): la request cercata, o
+ * undefined, e quelle piu' recenti dello stesso storage (TSN maggiore: i TSN hanno sempre 23 cifre), che un rollback
+ * si porterebbe via.
+ */
 async function findRequestOfTarget(
   client: BwClient, requestTsn: string, storage: string, target: string, targetType: string,
-): Promise<RequestRow | undefined> {
+): Promise<{ found: RequestRow | undefined; later: RequestRow[] }> {
   const url =
     '/sap/bc/http/sap/bw4/v1/manage/requests' +
     `?tlogo=${encodeURIComponent(targetType.toLowerCase())}` +
@@ -322,8 +326,17 @@ async function findRequestOfTarget(
     '&status=N,GG,GR,YG,RR,YR,RG,U,Y,X';
   // Ogni GET della famiglia manage vuole Content-Type: application/json anche senza corpo (request_monitor.ts).
   const res = await client.rawGet(url, { 'Content-Type': 'application/json', Accept: '*/*' });
-  const rows = JSON.parse(res.body) as RequestRow[];
-  return rows.find((r) => (r.requestTsn ?? '').trim() === requestTsn && (r.storage ?? '').trim().toUpperCase() === storage);
+  const rows = (JSON.parse(res.body) as RequestRow[]).filter((r) => (r.storage ?? '').trim().toUpperCase() === storage);
+  const tsnOf = (r: RequestRow) => (r.requestTsn ?? '').trim();
+  return {
+    found: rows.find((r) => tsnOf(r) === requestTsn),
+    later: rows.filter((r) => tsnOf(r) > requestTsn).sort((a, b) => tsnOf(a).localeCompare(tsnOf(b))),
+  };
+}
+
+function rowLine(r: RequestRow): string {
+  return `${(r.requestTsn ?? '').trim()} (${r.requestStatus ?? '?'}/${r.lastProcessStatus ?? '?'}` +
+    `${r.statusTooltip ? `, ${r.statusTooltip}` : ''})`;
 }
 
 function required(args: Record<string, unknown>, key: string): string {
@@ -371,7 +384,7 @@ export async function prodPreflight(op: ProdOp, client: BwClient, args: Record<s
   }
   if (op === 'delete_request') {
     const { requestTsn, storage, target, targetType } = singleRequestArgs(args);
-    const found = await findRequestOfTarget(client, requestTsn, storage, target, targetType);
+    const { found, later } = await findRequestOfTarget(client, requestTsn, storage, target, targetType);
     if (!found) {
       throw new Error(
         `Request ${requestTsn} (${storage}) not found among the latest ${REQUEST_LOOKUP_TOP} requests of ` +
@@ -386,6 +399,16 @@ export async function prodPreflight(op: ProdOp, client: BwClient, args: Record<s
         'deleted: nothing was sent to BW.',
       );
     }
+    // Un rollback si porta via anche le request successive dello stesso storage: su PROD tutte rosse, o niente.
+    const swept = isRollbackStorage(storage) ? later : [];
+    const notRed = swept.filter((r) => !isRedRequest(r.requestStatus, r.lastProcessStatus));
+    if (notRed.length > 0) {
+      throw new Error(
+        `Request ${requestTsn} of ${target} is red, but on storage ${storage} BW would roll it back together with every ` +
+        `later request of the same storage, and these are not red: ${notRed.map(rowLine).join(', ')}. On PROD only red ` +
+        'requests can be removed: nothing was sent to BW.',
+      );
+    }
     const action = isRollbackStorage(storage)
       ? `Would ROLL BACK request ${requestTsn} (${storage}) of ${target} in PROD: BW undoes it and every LATER activation ` +
         'of the same storage, with the load requests underneath.'
@@ -393,11 +416,17 @@ export async function prodPreflight(op: ProdOp, client: BwClient, args: Record<s
     return {
       summary: [
         action,
+        ...(isRollbackStorage(storage)
+          ? [swept.length > 0
+            ? `Later requests of ${storage} that go with it (all red): ${swept.map(rowLine).join(', ')}.`
+            : `No later request on ${storage}: only this one goes.`]
+          : []),
         `State now: red, ${status}; ${found.records ?? '?'} records, ${found.lastTimeStamp ?? 'no timestamp'}` +
           `${found.requestTsnExternal ? `, ${found.requestTsnExternal}` : ''}.`,
         'Asynchronous: after the run, confirm with bw_monitor (list_requests on the target).',
       ],
-      snapshot: `request|${target}|${targetType}|${requestTsn}|${storage}|${found.requestStatus ?? ''}|${found.lastProcessStatus ?? ''}`,
+      snapshot: `request|${target}|${targetType}|${requestTsn}|${storage}|${found.requestStatus ?? ''}|${found.lastProcessStatus ?? ''}` +
+        swept.map((r) => `|${(r.requestTsn ?? '').trim()}:${r.requestStatus ?? ''}:${r.lastProcessStatus ?? ''}`).join(''),
     };
   }
   const dtp = required(args, 'dtp_name');

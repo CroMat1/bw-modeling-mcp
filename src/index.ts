@@ -11436,7 +11436,18 @@ async function handleProdOp(
       `${target.trim().toUpperCase()} is not among the objects admitted for PROD runs (BW_PROD_OPS_OBJECTS). Nothing was sent to BW.`,
     );
   }
-  const { dry_run: dryRun, confirm_token: token, ...baseArgs } = args;
+  const { dry_run: dryRun, confirm_token: token, ...rawArgs } = args;
+  // delete_request: al tool base gli argomenti normalizzati (TSN senza spazi, storage e target in maiuscolo), gli
+  // stessi della prova; un argomento sbagliato e' un rifiuto prima di contattare BW.
+  let baseArgs: Record<string, unknown> = rawArgs;
+  if (op === 'delete_request') {
+    try {
+      const a = singleRequestArgs(rawArgs);
+      baseArgs = { request_tsn: a.requestTsn, storage: a.storage, target: a.target, target_type: a.targetType };
+    } catch (err) {
+      throw new McpError(ErrorCode.InvalidParams, `${(err as Error).message} Nothing was sent to BW.`);
+    }
+  }
   return withEnvironmentClient(state, async () => {
     const client = currentClient() ?? createClientFromEnv();
     const pre = await prodPreflight(op, client, baseArgs);

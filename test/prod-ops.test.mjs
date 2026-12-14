@@ -421,3 +421,49 @@ test('bw_dev_delete_request su un BW finto: una cancellazione, senza prova', asy
     fake.server.close();
   }
 });
+
+test('bw_prod_delete_request, rollback: una successiva non rossa = rifiuto; successive rosse = elencate', async () => {
+  const later = (n, st, ps) => ({ requestTsn: `2026121409130000000${n}000`, storage: 'ATAT', requestStatus: st, lastProcessStatus: ps });
+  const target = { requestTsn: TSN, storage: 'ATAT', requestStatus: 'RR', lastProcessStatus: 'R' };
+  const args = { request_tsn: TSN, storage: 'ATAT', target: 'IOBJ_A', target_type: 'IOBJ', dry_run: true };
+  const verde = await fakeBw([target, later(2, 'GG', 'G'), { ...later(3, 'GG', 'G'), storage: 'ATTE' }]);
+  try {
+    const { results } = await probe({ ...PROD, BW_PROD_URL: verde.url, BW_PROD_OPS: 'delete_request' }, [
+      { name: 'bw_prod_delete_request', arguments: args },
+    ]);
+    assert.ok(failed(results[0]));
+    assert.match(textOf(results[0]), /these are not red: 20261214091300000002000/);
+    assert.doesNotMatch(textOf(results[0]), /0003000/, 'un altro storage non conta');
+    assert.equal(verde.posts.length, 0);
+  } finally {
+    verde.server.close();
+  }
+  const rosse = await fakeBw([later(4, 'RR', 'R'), target, { ...later(9, 'GG', 'G'), requestTsn: '20261214080000000001000' }]);
+  try {
+    const { results } = await probe({ ...PROD, BW_PROD_URL: rosse.url, BW_PROD_OPS: 'delete_request' }, [
+      { name: 'bw_prod_delete_request', arguments: args },
+    ]);
+    assert.ok(!failed(results[0]), textOf(results[0]));
+    assert.match(textOf(results[0]), /that go with it \(all red\): 20261214091300000004000/);
+    assert.doesNotMatch(textOf(results[0]), /20261214080000000001000/, 'una request precedente non va con il rollback');
+    assert.equal(rosse.posts.length, 0);
+  } finally {
+    rosse.server.close();
+  }
+});
+
+test('bw_prod_delete_request: al tool base arrivano gli argomenti normalizzati', async () => {
+  const red = { requestTsn: TSN, storage: 'AQ', requestStatus: 'RR', lastProcessStatus: 'R' };
+  const fake = await fakeBw([red]);
+  try {
+    const args = { request_tsn: ` ${TSN} `, storage: 'aq', target: 'adso_a' };
+    const { results } = await probe({ ...PROD, BW_PROD_URL: fake.url, BW_PROD_OPS: 'delete_request' }, [
+      { name: 'bw_prod_delete_request', arguments: { ...args, dry_run: true } },
+      (r) => ({ name: 'bw_prod_delete_request', arguments: { ...args, confirm_token: tokenOf(r[0]) } }),
+    ]);
+    assert.ok(!failed(results[1]), textOf(results[1]));
+    assert.deepEqual(JSON.parse(fake.posts[0].body).requests, [{ request: TSN, storage: 'AQ' }]);
+  } finally {
+    fake.server.close();
+  }
+});
