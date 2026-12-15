@@ -592,6 +592,75 @@ function holdsLock(client: BwClient): boolean {
 }
 
 /**
+ * Cookie mode (BW Bridge behind its approuter): the ADT session of a lock sequence.
+ *
+ * Basic mode sends `X-sap-adt-sessiontype: stateful` on every request, so a lock, the write
+ * that quotes its handle and the unlock share one backend context. Cookie mode sends no
+ * session type by default (a first stateful request without a backend session is refused with
+ * 401), and the approuter keeps the `sap-contextid` of the last stateful context itself. So
+ * after a lock the next request (the create POST, a PUT) arrived stateless in that context:
+ * the backend ended it and refused the handle, HTTP 423 "Lock handle for object … could not be
+ * created" (ExceptionResourceInvalidLockHandle), seen live on BW Bridge DEV on 15/12/2026.
+ *
+ * The rule here, for cookie mode only: from a lock until its unlock every request of the same
+ * identity is stateful and quotes the lock's context id (the one the lock answered with, or
+ * none, which leaves the approuter's own). The lock that opens a sequence sends an empty
+ * `sap-contextid=`, so it never lands in a context that has already ended. Outside a sequence a
+ * request is stateless and sends an empty `sap-contextid=` too: a stateless request that quoted
+ * the context would end it, and on /sap/bc/adt a context the approuter still remembers after it
+ * ended answers 400 to everything (mcp/abap e8c497d). The state is per identity, not per client,
+ * because a sequence can span MCP calls (lock and write in bw_update, unlock in bw_activate) and
+ * every call builds its own client. A request that names its own session type keeps it.
+ *
+ * A lock that is never released through `action=unlock` (a flow that ends otherwise) would keep
+ * the sequence open: after COOKIE_SEQUENCE_IDLE_MS without requests it is dropped, as is the whole
+ * sequence on a 400 that says the context is gone.
+ */
+interface CookieSequence {
+  contextId?: string;
+  /** Locked object paths (lowercase, without a trailing /m). */
+  locks: Set<string>;
+  lastActivity: number;
+}
+const cookieSequences = new Map<string, CookieSequence>();
+const COOKIE_SEQUENCE_IDLE_MS = 14 * 60 * 1000;
+const SESSION_TYPE_HEADER = 'x-sap-adt-sessiontype';
+
+/** The object path and the lock action of a request URL. */
+export function lockActionOf(url: string): { path: string; action?: 'lock' | 'unlock' } {
+  const parsed = new URL(url, 'http://bw.invalid');
+  const path = parsed.pathname.toLowerCase().replace(/\/m$/, '');
+  let action: string | undefined;
+  for (const [k, v] of parsed.searchParams) {
+    if (k.toLowerCase() === 'action' || k.toLowerCase() === '_action') action = v.toLowerCase();
+  }
+  return { path, action: action === 'lock' || action === 'unlock' ? action : undefined };
+}
+
+/** A Cookie header with `sap-contextid` replaced: by `id` ("" = empty), or removed when undefined. */
+export function withContextId(cookie: string | undefined, id: string | undefined): string {
+  const parts = (cookie ?? '')
+    .split(/;\s*/)
+    .filter((c) => c && !/^sap-contextid=/i.test(c));
+  if (id !== undefined) parts.push(`sap-contextid=${id}`);
+  return parts.join('; ');
+}
+
+function namesSessionType(headers: Record<string, unknown>): boolean {
+  return Object.keys(headers).some((k) => k.toLowerCase() === SESSION_TYPE_HEADER);
+}
+
+function headerValue(headers: Record<string, unknown>, name: string): unknown {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
+}
+
+/** Only for tests: the cookie-mode sequence of an identity. */
+export function cookieSequenceForTest(identity: string): Readonly<CookieSequence> | undefined {
+  return cookieSequences.get(identity);
+}
+
+/**
  * The clients built during one tool call, so their sessions can be ended when it is over.
  *
  * Every client logs on with its own CSRF fetch, and every request it sends is stateful, so each
@@ -761,6 +830,68 @@ export class BwClient {
         this.frozenCookies.add(name);
       }
     }
+    this.installCookieSequence(this.http);
+  }
+
+  /** Cookie mode: lock sequences stateful in one context (see `cookieSequences`). No-op otherwise. */
+  private installCookieSequence(instance: AxiosInstance): void {
+    if (this.opts.auth.kind !== 'cookies') return;
+    const identity = this.identityKey();
+    instance.interceptors.request.use((config) => {
+      const now = Date.now();
+      let seq = cookieSequences.get(identity);
+      if (seq && seq.locks.size && now - seq.lastActivity > COOKIE_SEQUENCE_IDLE_MS) {
+        cookieSequences.delete(identity);
+        seq = undefined;
+      }
+      const { path, action } = lockActionOf(config.url ?? '');
+      const open = !!seq && seq.locks.size > 0;
+      const headers = config.headers as unknown as Record<string, unknown>;
+      const cookie = headerValue(headers, 'cookie') as string | undefined;
+      let contextId: string | undefined;
+      if (open) {
+        contextId = seq!.contextId; // undefined: the approuter's own context
+        seq!.lastActivity = now;
+      } else {
+        contextId = ''; // a lock opening a sequence, or a stateless request: no old context
+      }
+      const stateful = open || action === 'lock';
+      if (stateful && !namesSessionType(headers)) config.headers.set('X-sap-adt-sessiontype', 'stateful');
+      if (cookie !== undefined) config.headers.set('Cookie', withContextId(cookie, contextId));
+      (config as any).bwCookieSequence = { path, action, stateful };
+      return config;
+    });
+    instance.interceptors.response.use((response) => {
+      const info = (response.config as any).bwCookieSequence as
+        | { path: string; action?: 'lock' | 'unlock'; stateful: boolean }
+        | undefined;
+      if (!info) return response;
+      let seq = cookieSequences.get(identity);
+      if (response.status === 400 && typeof response.data === 'string' &&
+          /session\s+timed\s+out|session\s+no\s+longer\s+exists/i.test(response.data)) {
+        cookieSequences.delete(identity);
+        return response;
+      }
+      const setCookies = (response.headers['set-cookie'] as string[] | undefined) ?? [];
+      const ctx = setCookies
+        .map((c) => /^\s*sap-contextid=([^;]*)/i.exec(c)?.[1])
+        .find((v) => v !== undefined);
+      if (info.action === 'lock' && response.status < 400) {
+        if (!seq || !seq.locks.size) {
+          seq = { locks: new Set(), lastActivity: Date.now() };
+          cookieSequences.set(identity, seq);
+        }
+        seq.locks.add(info.path);
+        if (ctx) seq.contextId = ctx;
+      } else if (info.stateful && seq && ctx) {
+        seq.contextId = ctx;
+      }
+      if (info.action === 'unlock' && seq) {
+        seq.locks.delete(info.path);
+        if (!seq.locks.size) cookieSequences.delete(identity);
+      }
+      return response;
+    });
   }
 
   /**
@@ -1565,6 +1696,7 @@ export class BwClient {
       // Wipe every axios default-header bucket so nothing leaks through
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
+    this.installCookieSequence(freshHttp);
 
     const cookieHdr = this.cookieHeader();
     const response = await freshHttp.post(url, body, {
@@ -1643,6 +1775,7 @@ export class BwClient {
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
+    this.installCookieSequence(freshHttp);
 
     const cookieHdr = this.cookieHeader();
     const response = await freshHttp.put(url, body, {
@@ -1680,6 +1813,7 @@ export class BwClient {
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
+    this.installCookieSequence(freshHttp);
     const cookieHdr = this.cookieHeader();
     const response = await freshHttp.delete(url, {
       headers: {
