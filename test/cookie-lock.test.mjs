@@ -1,8 +1,12 @@
 // Modo cookie (BW Bridge dietro l'approuter): lock, scrittura e unlock nello stesso contesto stateful.
 // Dal vivo il 15/12/2026, Bridge DEV: il lock andava stateful_enqueue, la POST di creazione stateless nello stesso
-// contesto, il backend lo chiudeva e rifiutava l'handle (HTTP 423, ExceptionResourceInvalidLockHandle).
+// contesto, il backend lo chiudeva e rifiutava l'handle (HTTP 423, ExceptionResourceInvalidLockHandle). Con la POST
+// stateful il 423 restava: sotto stateful_enqueue il Bridge da' l'handle ma non tiene il contesto. Con il lock
+// stateful la POST e' passata (fino al rifiuto di $TMP, che sul Bridge non e' ammesso).
 // Nessun sistema SAP: un finto BW su 127.0.0.1 che applica la regola del Bridge, approuter compreso:
-//  - una richiesta stateful senza contesto valido ne apre uno nuovo (Set-Cookie sap-contextid);
+//  - una richiesta stateful senza contesto valido ne apre uno nuovo; l'approuter lo ricorda e, come dal vivo, non lo
+//    rimanda al client (forwardContext: true per il caso in cui lo rimanda, Set-Cookie sap-contextid);
+//  - un lock stateful_enqueue da' l'handle ma non tiene il contesto (enqueueKeepsNoContext, come dal vivo);
 //  - una richiesta stateless che nomina un contesto (o che non lo nomina: l'approuter mette il suo) lo chiude;
 //    `sap-contextid=` vuoto non nomina nessun contesto;
 //  - un handle vale solo in una richiesta stateful nel contesto vivo del lock, altrimenti 423.
@@ -22,7 +26,7 @@ function contextIdOf(cookie) {
   return m ? m[1] : undefined;
 }
 
-async function fakeBridge({ failCreate = false } = {}) {
+async function fakeBridge({ failCreate = false, forwardContext = false, enqueueKeepsNoContext = true } = {}) {
   const contexts = new Map(); // id -> { alive, handles: Set }
   let slot; // l'ultimo contesto stateful che l'approuter ricorda
   let n = 0;
@@ -30,7 +34,8 @@ async function fakeBridge({ failCreate = false } = {}) {
   const server = http.createServer(async (req, res) => {
     for await (const _ of req);
     const url = new URL(req.url, 'http://fake');
-    const stateful = /^stateful/i.test(req.headers['x-sap-adt-sessiontype'] ?? '');
+    const st = req.headers['x-sap-adt-sessiontype'];
+    const stateful = /^stateful/i.test(st ?? '');
     const sent = contextIdOf(req.headers.cookie);
     let ctx = sent === undefined ? slot : sent || undefined;
     if (!stateful) {
@@ -40,11 +45,11 @@ async function fakeBridge({ failCreate = false } = {}) {
       ctx = `c${++n}`;
       contexts.set(ctx, { alive: true, handles: new Set() });
       slot = ctx;
-      res.setHeader('set-cookie', [`sap-contextid=${ctx}; path=/`]);
+      if (forwardContext) res.setHeader('set-cookie', [`sap-contextid=${ctx}; path=/`]);
     }
     const action = url.searchParams.get('action');
     const handle = url.searchParams.get('lockHandle');
-    seen.push({ method: req.method, path: url.pathname, action, handle, stateful, sent, ctx });
+    seen.push({ method: req.method, path: url.pathname, action, handle, st, stateful, sent, ctx });
     if (url.pathname.endsWith('/repo/is/systeminfo')) {
       res.setHeader('x-csrf-token', 'tok');
       res.end('<systeminfo/>');
@@ -53,6 +58,7 @@ async function fakeBridge({ failCreate = false } = {}) {
     if (action === 'lock') {
       const h = ctx ? `H-${ctx}` : 'H-none';
       if (ctx) contexts.get(ctx).handles.add(h);
+      if (ctx && enqueueKeepsNoContext && /^stateful_enqueue$/i.test(st ?? '')) contexts.get(ctx).alive = false;
       res.end(`<asx:abap><asx:values><DATA><LOCK_HANDLE>${h}</LOCK_HANDLE></DATA></asx:values></asx:abap>`);
       return;
     }
@@ -100,12 +106,31 @@ test('cookie: lock, create e unlock nello stesso contesto; dopo, letture statele
 
     const lock = f.seen.find((r) => r.action === 'lock');
     assert.equal(lock.sent, '', 'il lock che apre la sequenza manda sap-contextid vuoto');
+    assert.equal(lock.st, 'stateful', 'il lock chiesto stateful_enqueue parte stateful');
     const create = f.seen.find((r) => r.method === 'POST' && r.handle);
-    assert.ok(create.stateful && create.sent === 'c1', JSON.stringify(create));
+    assert.ok(create.stateful && create.ctx === 'c1', JSON.stringify(create));
     const unlock = f.seen.find((r) => r.action === 'unlock');
-    assert.ok(unlock.stateful && unlock.sent === 'c1', JSON.stringify(unlock));
+    assert.ok(unlock.stateful && unlock.ctx === 'c1', JSON.stringify(unlock));
     const after = f.seen.at(-1);
     assert.ok(!after.stateful && after.sent === '', JSON.stringify(after));
+  } finally {
+    await f.close();
+  }
+});
+
+test('cookie: approuter che rimanda sap-contextid: la sequenza lo cita, e la lettura dopo l\'unlock no', async () => {
+  const f = await fakeBridge({ forwardContext: true });
+  try {
+    const c = cookieClient(f.url);
+    const h = await c.lock('area', 'ZSPHFWD', { activity_context: 'CREA' }, 'stateful_enqueue');
+    await c.create('area', 'ZSPHFWD', h, '<x/>');
+    await c.unlock('area', 'ZSPHFWD');
+    await c.get('/sap/bw/modeling/area/zsphfwd', 'application/xml');
+    const create = f.seen.find((r) => r.method === 'POST' && r.handle);
+    assert.ok(create.stateful && create.sent === 'c1' && create.ctx === 'c1', JSON.stringify(create));
+    const unlock = f.seen.find((r) => r.action === 'unlock');
+    assert.ok(unlock.stateful && unlock.sent === 'c1', JSON.stringify(unlock));
+    assert.equal(f.seen.at(-1).sent, '');
   } finally {
     await f.close();
   }
@@ -121,7 +146,7 @@ test('cookie: sequenza su due chiamate (client diversi, stessa identita\'): la P
     await b.put('area', 'ZSPHTWO', h, '<x/>');
     await b.unlock('area', 'ZSPHTWO'); // passa dal client del lock (lockSessions)
     const put = f.seen.find((r) => r.method === 'PUT');
-    assert.ok(put.stateful && put.sent === 'c1', JSON.stringify(put));
+    assert.ok(put.stateful && put.ctx === 'c1', JSON.stringify(put));
     assert.equal(cookieSequenceForTest(`cookies@${f.url}/`), undefined);
   } finally {
     await f.close();
@@ -136,7 +161,7 @@ test('cookie: create fallita, l\'unlock di ripiego resta nel contesto del lock',
     await assert.rejects(c.create('area', 'ZSPHFAIL', h, '<x/>'), /500/);
     await c.unlock('area', 'ZSPHFAIL');
     const unlock = f.seen.find((r) => r.action === 'unlock');
-    assert.ok(unlock.stateful && unlock.sent === 'c1', JSON.stringify(unlock));
+    assert.ok(unlock.stateful && unlock.ctx === 'c1', JSON.stringify(unlock));
     assert.equal(cookieSequenceForTest(`cookies@${f.url}/`), undefined);
   } finally {
     await f.close();
@@ -154,7 +179,7 @@ test('cookie: lock dalle strade raw (rawPost senza tipo di sessione) diventa sta
     await c.rawPut(`/sap/bw/modeling/rsds/ZDS/LSYS/m?lockHandle=${h}`, '<x/>', { 'Content-Type': 'application/xml', 'x-csrf-token': csrf });
     await c.rawPost('/sap/bw/modeling/rsds/ZDS/LSYS?action=unlock', '', { 'x-csrf-token': csrf });
     const put = f.seen.find((r) => r.method === 'PUT');
-    assert.ok(put.stateful && put.sent === 'c1', JSON.stringify(put));
+    assert.ok(put.stateful && put.ctx === 'c1', JSON.stringify(put));
     assert.equal(cookieSequenceForTest(`cookies@${f.url}/`), undefined);
   } finally {
     await f.close();
@@ -176,7 +201,7 @@ test('cookie: un tipo di sessione esplicito resta quello del chiamante', async (
 });
 
 test('modo basic invariato: stateful su ogni richiesta, nessun sap-contextid aggiunto', async () => {
-  const f = await fakeBridge();
+  const f = await fakeBridge({ enqueueKeepsNoContext: false }); // BW/4HANA classico: l'handle sotto stateful_enqueue vale
   try {
     const c = new BwClient({ url: f.url, auth: { kind: 'basic', user: 'u', password: 'p' } });
     const h = await c.lock('area', 'ZSPHBASIC', {}, 'stateful_enqueue');

@@ -610,7 +610,15 @@ function holdsLock(client: BwClient): boolean {
  * the context would end it, and on /sap/bc/adt a context the approuter still remembers after it
  * ended answers 400 to everything (mcp/abap e8c497d). The state is per identity, not per client,
  * because a sequence can span MCP calls (lock and write in bw_update, unlock in bw_activate) and
- * every call builds its own client. A request that names its own session type keeps it.
+ * every call builds its own client. A request that names its own session type keeps it, with one
+ * exception: a lock asked as `stateful_enqueue` goes out as `stateful`. Under `stateful_enqueue`
+ * the Bridge returns a handle and keeps no context for it, so the write that quotes it is refused
+ * with the same 423 even when it runs stateful (live on Bridge DEV, 15/12/2026; classic BW does the
+ * same, see `lockSessionType`). The Bridge reports itself as BW/4HANA, so `lockSessionType`
+ * passes `stateful_enqueue` through; the correction lives here, where cookie mode is known.
+ *
+ * The approuter does not always hand `sap-contextid` back (on Bridge DEV it never did): then the
+ * sequence quotes no context id and the approuter puts in the one it keeps, the lock's.
  *
  * A lock that is never released through `action=unlock` (a flow that ends otherwise) would keep
  * the sequence open: after COOKIE_SEQUENCE_IDLE_MS without requests it is dropped, as is the whole
@@ -857,6 +865,10 @@ export class BwClient {
       }
       const stateful = open || action === 'lock';
       if (stateful && !namesSessionType(headers)) config.headers.set('X-sap-adt-sessiontype', 'stateful');
+      // A lock asked as stateful_enqueue runs as plain stateful, as on classic (lockSessionType).
+      if (action === 'lock' && /^stateful_enqueue$/i.test(String(headerValue(headers, SESSION_TYPE_HEADER) ?? ''))) {
+        config.headers.set('X-sap-adt-sessiontype', 'stateful');
+      }
       if (cookie !== undefined) config.headers.set('Cookie', withContextId(cookie, contextId));
       (config as any).bwCookieSequence = { path, action, stateful };
       return config;
