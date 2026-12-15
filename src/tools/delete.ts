@@ -190,6 +190,29 @@ async function deleteOnActivePath(client: BwClient, type: 'plsq' | 'filter', obj
   });
 }
 
+/**
+ * Refuse to delete an object that does not exist.
+ *
+ * BW bridge answers the delete lock and the DELETE of an object that does not exist with HTTP 200
+ * (seen live on 15/12/2026 with an InfoArea), so the delete reported success for nothing. The same
+ * resource is read first: a 404 that says the object does not exist stops here, before any lock.
+ * Any other answer — the object, or an error that says nothing about its existence — leaves the
+ * decision to the delete, as before.
+ */
+async function assertExists(client: BwClient, type: string, objectName: string, mediaType: string): Promise<void> {
+  try {
+    await client.get(`/sap/bw/modeling/${type}/${bwSeg(objectName.toLowerCase())}/m`, mediaType);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/→ HTTP 404\b/.test(message) && /ExceptionResourceNotFound|does not exist/i.test(message)) {
+      throw new Error(
+        `${type.toUpperCase()} ${objectName.toUpperCase()} does not exist: nothing was deleted. ` +
+        `(${message.split('\n').slice(0, 2).join(' ').slice(0, 300)})`,
+      );
+    }
+  }
+}
+
 export async function bwDelete(
   client: BwClient,
   objectType: string,
@@ -215,6 +238,9 @@ export async function bwDelete(
   }
 
   const mediaType = MEDIA_TYPES[typeLower] ?? 'application/xml';
+
+  // 0. The object must exist: the bridge would otherwise "delete" nothing and answer 200.
+  await assertExists(client, typeLower, objectName, mediaType);
 
   // 1. Lock — uses /m before ?action=lock (delete-specific lock URL)
   const lockHandle = await client.lockForDelete(typeLower, objectName, mediaType);
