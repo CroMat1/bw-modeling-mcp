@@ -11203,7 +11203,7 @@ function environmentLines(cfg: EnvironmentsConfig): string[] {
   return [
     header,
     ...lines,
-    cfg.defaultEnv
+    cfg.defaultEnv && !cfg.requireEnvironment
       ? `When environment is omitted the call goes to "${cfg.defaultEnv}". A call never falls back to the other system.`
       : 'There is no default environment: pass it on every call. A call never falls back to the other system.',
   ];
@@ -11357,10 +11357,22 @@ export function stampEnvironment<T>(result: T, name: Environment, defaulted: boo
 /** Every listed tool takes `environment`; it is read and removed before the call is dispatched. */
 function withEnvironmentParameter<T extends ToolDefinition>(tools: T[], cfg: EnvironmentsConfig): T[] {
   const parameter = environmentParameter(cfg);
-  return tools.map((t) => ({
-    ...t,
-    inputSchema: { ...t.inputSchema, properties: { ...(t.inputSchema.properties ?? {}), environment: parameter } },
-  }));
+  return tools.map((t) => {
+    // BW_REQUIRE_ENVIRONMENT: `environment` fra i required, cosi' il modello lo vede prima della chiamata.
+    // Non su bw_describe, che non raggiunge nessun sistema.
+    const required =
+      cfg.requireEnvironment && t.name !== DESCRIBE_TOOL
+        ? [...new Set([...((t.inputSchema as { required?: string[] }).required ?? []), 'environment'])]
+        : (t.inputSchema as { required?: string[] }).required;
+    return {
+      ...t,
+      inputSchema: {
+        ...t.inputSchema,
+        properties: { ...(t.inputSchema.properties ?? {}), environment: parameter },
+        ...(required ? { required } : {}),
+      },
+    };
+  });
 }
 
 // ── Esecuzioni PROD (alias bw_prod_*, prod-ops.ts) ───────────────────────────
@@ -11724,7 +11736,7 @@ export async function startStdio(): Promise<void> {
   const states = usableEnvironments(cfg);
   process.stderr.write(
     `[bw-modeling-mcp] Environments: ${states.length ? states.map((s) => `${s.name}${s.readOnly ? ' (read-only)' : ' (writable)'}`).join(', ') : 'none configured'}` +
-      `${cfg.defaultEnv ? `; default ${cfg.defaultEnv}` : ''}\n`,
+      `${cfg.requireEnvironment ? '; environment required on every call' : cfg.defaultEnv ? `; default ${cfg.defaultEnv}` : ''}\n`,
   );
   // TLS per environment: names of variables only, never a path. An unreadable CA file is said here, and every
   // call to that environment then fails with the same message: nothing is sent unverified instead.

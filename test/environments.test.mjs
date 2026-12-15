@@ -372,3 +372,60 @@ test('stdio: ogni risposta dice su quale environment e\' andata (_meta e un ulti
     prod.server.close();
   }
 });
+
+// ── BW_REQUIRE_ENVIRONMENT (15/12/2026): environment obbligatorio, anche con un solo ambiente ──
+
+test('BW_REQUIRE_ENVIRONMENT: senza environment rifiuto con l\'elenco, con uno o due ambienti; spento resta il default', () => {
+  const one = resolveEnvironments({ ...DEV, BW_REQUIRE_ENVIRONMENT: '1' });
+  assert.equal(one.requireEnvironment, true);
+  assert.equal(one.defaultEnv, 'dev');
+  for (const missing of [undefined, null, '']) {
+    const r = selectEnvironment(one, missing);
+    assert.equal(r.ok, false);
+    assert.equal(r.message, 'Pass environment: one of "dev".');
+  }
+  assert.equal(selectEnvironment(one, 'dev').ok, true);
+
+  const two = resolveEnvironments({ ...DEV, ...PROD, BW_ALLOWED_ENVS: 'dev,prod', BW_REQUIRE_ENVIRONMENT: 'true' });
+  assert.equal(selectEnvironment(two, undefined).message, 'Pass environment: one of "dev", "prod".');
+  assert.equal(selectEnvironment(two, 'prod').ok, true);
+  // gli alias passano un ambiente fisso: non cambiano
+  assert.equal(selectEnvironment(two, 'dev').state.name, 'dev');
+
+  const legacy = resolveEnvironments({ ...LEGACY, BW_REQUIRE_ENVIRONMENT: '1' });
+  assert.equal(selectEnvironment(legacy, undefined).message, 'Pass environment: one of "prod".');
+
+  for (const off of [undefined, '0', 'false', 'FALSE']) {
+    const cfg = resolveEnvironments({ ...DEV, ...(off === undefined ? {} : { BW_REQUIRE_ENVIRONMENT: off }) });
+    assert.equal(cfg.requireEnvironment, false, String(off));
+    assert.equal(selectEnvironment(cfg, undefined).state.name, 'dev', String(off));
+  }
+  assert.match(environmentParameter(one).description, /Required on every call: there is no default/);
+  assert.doesNotMatch(environmentParameter(resolveEnvironments(DEV)).description, /Required on every call/);
+});
+
+test('stdio, BW_REQUIRE_ENVIRONMENT: environment fra i required (non su bw_describe), chiamata senza rifiutata prima di BW', async () => {
+  const dev = await fakeBw();
+  try {
+    const env = {
+      BW_ALLOWED_ENVS: 'dev', BW_SESSION_CLOSE: 'off', BW_DEV_READ_ONLY: '0', BW_REQUIRE_ENVIRONMENT: '1',
+      BW_DEV_URL: dev.url, BW_DEV_USER: 'u', BW_DEV_PASSWORD: 'p',
+    };
+    const { init, tools, results, stderr } = await probe(env, [
+      { method: 'tools/call', params: { name: 'bw_read', arguments: { type: 'adso', name: 'ZENVTEST' } } },
+      { method: 'tools/call', params: { name: 'bw_describe', arguments: {} } },
+    ]);
+    for (const t of tools) {
+      if (t.name === 'bw_dev_delete_request') { assert.equal(t.inputSchema.properties.environment, undefined); continue; }
+      const required = (t.inputSchema.required ?? []).includes('environment');
+      assert.equal(required, t.name !== 'bw_describe', t.name);
+    }
+    assert.match(init.instructions, /There is no default environment: pass it on every call/);
+    assert.match(stderr, /Environments: dev \(writable\); environment required on every call/);
+    assert.match(results[0].error?.message ?? '', /Pass environment: one of "dev"\./);
+    assert.deepEqual(touching(dev.seen), [], 'senza environment a BW non arriva niente per l\'oggetto');
+    assert.ok(results[1].result?.content?.[0]?.text, JSON.stringify(results[1]));
+  } finally {
+    dev.server.close();
+  }
+});

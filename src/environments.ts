@@ -21,6 +21,10 @@
  *                     Default `dev`, come nel DSP; con le sole variabili vecchie, default `prod`.
  *   BW_READ_ONLY      interruttore globale: un valore vero chiude TUTTI gli ambienti in sola lettura.
  *                     `0`/`false` non apre niente (si ignora, con un avviso): per DEV vale BW_DEV_READ_ONLY.
+ *   BW_REQUIRE_ENVIRONMENT  un valore vero rende `environment` obbligatorio: una chiamata senza e' rifiutata anche con un
+ *                     solo ambiente servito, e lo schema dei tool lo mette fra i `required` (decisione di Matteo del
+ *                     15/12/2026 per sphera, che la impone dal lanciatore; spenta per default, chi usa il server da
+ *                     solo non cambia comportamento).
  *   BW_LANGUAGE       lingua, condivisa dai due ambienti (la leggono anche i tool di scrittura).
  *   BW_CA_FILE        CA (PEM) comune, per gli ambienti senza BW_<ENV>_CA_FILE. NODE_EXTRA_CA_CERTS resta valida.
  *
@@ -93,8 +97,10 @@ export interface EnvironmentsConfig {
   /** Da dove viene `allowed`: BW_ALLOWED_ENVS, il suo default (dev), le variabili vecchie (prod) o la destination HTTP. */
   allowedSource: 'explicit' | 'default' | 'legacy' | 'http';
   states: Record<Environment, EnvironmentState>;
-  /** L'ambiente di una chiamata senza `environment`, se ce n'e' uno. */
+  /** L'ambiente di una chiamata senza `environment`, se ce n'e' uno (non usato con requireEnvironment). */
   defaultEnv?: Environment;
+  /** BW_REQUIRE_ENVIRONMENT vera: `environment` obbligatorio su ogni chiamata, nessun default. */
+  requireEnvironment: boolean;
   /** Avvisi da scrivere su stderr all'avvio. */
   warnings: string[];
   /** Errore di configurazione che ferma l'avvio (BW_ALLOWED_ENVS con un valore ignoto). */
@@ -324,6 +330,10 @@ export function resolveEnvironments(env: NodeJS.ProcessEnv = process.env, http?:
     allowedSource: http ? 'http' : allowedRead.values ? 'explicit' : legacy ? 'legacy' : 'default',
     states,
     defaultEnv,
+    requireEnvironment: (() => {
+      const v = envValue(env, 'BW_REQUIRE_ENVIRONMENT');
+      return v !== undefined && !explicitlyOff(v);
+    })(),
     warnings,
     error: http ? undefined : allowedRead.error,
   };
@@ -351,7 +361,7 @@ export function selectEnvironment(cfg: EnvironmentsConfig, requested: unknown): 
   if (cfg.error) return { ok: false, message: `Configuration error: ${cfg.error}` };
   let name: Environment;
   if (requested === undefined || requested === null || requested === '') {
-    if (!cfg.defaultEnv) {
+    if (!cfg.defaultEnv || cfg.requireEnvironment) {
       const usable = usableEnvironments(cfg).map((s) => s.name);
       return {
         ok: false,
@@ -469,7 +479,11 @@ export function environmentParameter(cfg: EnvironmentsConfig): Record<string, un
     enum: offered,
     description:
       `Target BW system. Configured: ${status}. ` +
-      (cfg.defaultEnv ? `Default when omitted: "${cfg.defaultEnv}". ` : 'No default: pass it. ') +
+      (cfg.requireEnvironment
+        ? 'Required on every call: there is no default. '
+        : cfg.defaultEnv
+          ? `Default when omitted: "${cfg.defaultEnv}". `
+          : 'No default: pass it. ') +
       'prod is always read-only: write tools are refused there.',
   };
 }
