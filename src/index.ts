@@ -3232,6 +3232,10 @@ const TOOL_DEFINITIONS = [
             type: 'boolean',
             description: 'Error handling: track records after a failed request. Only with request_handling "cancel_no_track" and when the server admits it (TRACK_RECORDS).',
           },
+          handle_duplicate_records: {
+            type: 'boolean',
+            description: 'Update, DTP into an InfoObject (attributes or texts) only: handle duplicate record keys, so records with the same key in one request are processed instead of stopping the load or going to the error stack. Only when the server admits it for this DTP (IOBJ_HANDLE_DUPREC; bw_get_dtp lists it).',
+          },
           hana_execution: {
             type: 'boolean',
             description: 'Runtime: execute the DTP in SAP HANA. Only when the server allows it for this DTP; a DTP executed in SAP HANA has no temporary storage.',
@@ -9971,6 +9975,7 @@ async function handleToolCall(
           request_handling: args?.request_handling as UpdateDtpArgs['request_handling'],
           number_of_errors_per_package: args?.number_of_errors_per_package as number | undefined,
           track_records: args?.track_records as boolean | undefined,
+          handle_duplicate_records: args?.handle_duplicate_records as boolean | undefined,
           hana_execution: args?.hana_execution as boolean | undefined,
           level_of_detail: args?.level_of_detail as UpdateDtpArgs['level_of_detail'],
           parallel_processes: args?.parallel_processes as number | undefined,

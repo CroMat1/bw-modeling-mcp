@@ -134,6 +134,8 @@ interface DtpInfo {
   hanaExecution: Record<string, string>;
   levelOfDetail: string;
   batchManager: Record<string, string>;
+  /** Update settings of a master data target (target/infoObjectMasterData); empty for other targets. */
+  masterDataUpdate: Record<string, string>;
   filterFields: DtpFilterField[];
   globalRoutineCode: string[];
   semanticGroupFields: { name: string; description: string; isKey: boolean; isField: boolean }[];
@@ -171,7 +173,7 @@ export const DTP_ADMISSIBLE_SETTINGS: Record<string, { label: string; flag: bool
   ADSO_HIST_MOVEMENTS: { label: 'historical movements (target/dataStoreObject)', flag: true },
   IOBJ_INSERTONLY: { label: 'insert only (target/infoObjectMasterData)', flag: true },
   IOBJ_BOOKMODE: { label: 'book mode (target/infoObjectMasterData)', flag: true },
-  IOBJ_HANDLE_DUPREC: { label: 'handle duplicate records (target/infoObjectMasterData)', flag: true },
+  IOBJ_HANDLE_DUPREC: { label: 'handle duplicate record keys (target/infoObjectMasterData/handleDuplicateRecords)', flag: true },
 };
 
 /**
@@ -316,6 +318,7 @@ function parseDtpXml(xml: string, status: string): DtpInfo {
     hanaExecution: attrsOf('sapHANAExecution'),
     levelOfDetail: attrsOf('runtimeProperties')['levelOfDetail'] ?? '',
     batchManager: attrsOf('batchManager'),
+    masterDataUpdate: attrsOf('infoObjectMasterData'),
     filterFields,
     globalRoutineCode,
     semanticGroupFields,
@@ -381,6 +384,15 @@ export async function bwGetDtp(client: BwClient, dtpName: string, format: 'text'
     `  Technical request status: ${ex['technicalRequestStatus'] === 'X' ? 'red' : 'green'}`,
     `  Overall request status:  ${ex['overallStatusOfRequest'] === 'M' ? 'manual' : 'automatic'}`,
     `  Repeat red requests in process chain: ${yesNo(ex['automaticallyRepeatRedRequestsInProcessChain'])}`,
+  );
+  if (/^IOBJ/i.test(info.target.type)) {
+    lines.push(
+      '',
+      `── Update (master data target) ──`,
+      `  Handle duplicate record keys: ${yesNo(info.masterDataUpdate['handleDuplicateRecords'])}`,
+    );
+  }
+  lines.push(
     '',
     `── Error Handling ──`,
     `  Request handling:        ${pick(REQUEST_HANDLING_LITERAL, eh['requestHandling'])}`,
@@ -1256,6 +1268,7 @@ export interface UpdateDtpArgs {
   batch_class?: 'high' | 'medium' | 'low';
   server_type?: 'servers' | 'group' | 'host';
   server_name?: string;
+  handle_duplicate_records?: boolean;
   transport?: string;
   transport_lock_holder?: string;
 }
@@ -1283,6 +1296,41 @@ function setElementAttr(xml: string, element: string, attr: string, value: strin
   const attrRe = new RegExp(`\\b${attr}="[^"]*"`);
   const newAttrs = attrRe.test(attrs) ? attrs.replace(attrRe, `${attr}="${value}"`) : `${attrs} ${attr}="${value}"`;
   return xml.replace(re, () => `<${element}${newAttrs}${m[2]}`);
+}
+
+/**
+ * "Handle Duplicate Record Keys" (update tab of a DTP into an InfoObject: attributes, texts).
+ *
+ * The setting lives in the target, as `<target …><infoObjectMasterData handleDuplicateRecords="true"/></target>`
+ * (read on BW bridge, 15/12/2026). Off, the server leaves the attribute — and with no other
+ * setting, the element — out, so switching off removes the attribute rather than writing "false".
+ * The server lists the values it admits as IOBJ_HANDLE_DUPREC; a DTP into anything other than an
+ * InfoObject has no such setting.
+ */
+export function setHandleDuplicateRecords(xml: string, value: boolean, dtpName: string): string {
+  const targetTag = xml.match(/<target\b[^>]*?\/?>/)?.[0];
+  const targetType = targetTag?.match(/\btype="([^"]*)"/)?.[1] ?? '';
+  const admissible = parseAdmissibleAttributes(xml);
+  if (!admissible.has('IOBJ_HANDLE_DUPREC') && !/^IOBJ/i.test(targetType)) {
+    throw new Error(
+      `handle_duplicate_records applies only to a DTP into an InfoObject (master data or texts); ` +
+      `the target of DTP '${dtpName}' is ${targetType || 'unknown'}.`,
+    );
+  }
+  assertAdmissible(admissible, 'IOBJ_HANDLE_DUPREC', value ? 'X' : '', `handle_duplicate_records ${value}`);
+
+  const element = xml.match(/<infoObjectMasterData\b([^>]*?)(\/?)>/);
+  if (element) {
+    const attrs = element[1].replace(/\s*\bhandleDuplicateRecords="[^"]*"/, '');
+    const next = value ? `${attrs} handleDuplicateRecords="true"` : attrs;
+    return xml.replace(element[0], () => `<infoObjectMasterData${next}${element[2]}>`);
+  }
+  if (!value) return xml; // already off
+  if (!targetTag) throw new Error(`DTP '${dtpName}' has no <target> element.`);
+  const child = '<infoObjectMasterData handleDuplicateRecords="true"/>';
+  return targetTag.endsWith('/>')
+    ? xml.replace(targetTag, () => `${targetTag.slice(0, -2).trimEnd()}>${child}</target>`)
+    : xml.replace(targetTag, () => `${targetTag}${child}`);
 }
 
 function elementAttr(xml: string, element: string, attr: string): string | undefined {
@@ -1437,6 +1485,10 @@ function applyDtpExecutionSettings(xml: string, args: UpdateDtpArgs, dtpName: st
   if (args.server_name !== undefined) {
     xml = setElementAttr(xml, 'batchManager', 'serverName', args.server_name, dtpName);
     applied.push(`server name ${args.server_name || '(none)'}`);
+  }
+  if (args.handle_duplicate_records !== undefined) {
+    xml = setHandleDuplicateRecords(xml, args.handle_duplicate_records, dtpName);
+    applied.push(`handle duplicate record keys ${args.handle_duplicate_records}`);
   }
   return { xml, applied };
 }
